@@ -374,7 +374,10 @@ async function refreshEngine() {
       return;  // runEngineAction schedules a follow-up refreshEngine
     }
     const ok = !!(s && s.ready);
+    window.__engineReset = (s && s.reset) || [];
     if (ok) hideEngineBanner();
+    else if (window.__engineReset.length)
+      showEngineBanner(`Leftovers from another tool (${resetNames()}) are in your Steam folder and stop the setup from working. Set it up resets Steam first, your games and saves stay.`);
     else if (s && s.foreign && s.foreign.length)
       showEngineBanner(`Another unlocker (${s.foreign.join(", ")}) is hooking Steam and blocks activations. Click Finish setup to turn it off.`);
     else showEngineBanner(s && s.installed
@@ -403,13 +406,13 @@ function setEngineProgress(p, m) {
   if (m) { const bm = $("#engineBannerMsg"); if (bm) bm.textContent = m; }
 }
 
-async function runEngineAction(method, btn, okMsg) {
+async function runEngineAction(method, btn, okMsg, ...args) {
   window.__engineBusy = true;   // pause the live monitor while we install/repair
   loading(btn, true);
   setEngineProgress(0, "Starting…");
   let r = null;
   try {
-    r = await call(method);
+    r = await call(method, ...args);
     if (r && r.defender) {
       // Defender (Tamper Protection) blocked the official OST → route to LuaTools.
       handleDefenderBlock(r);
@@ -427,6 +430,21 @@ async function runEngineAction(method, btn, okMsg) {
   window.__engineBusy = false;
   setTimeout(refreshEngine, 1200);
   return r;
+}
+
+function resetNames() {
+  const names = window.__engineReset || [];
+  return names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${names.length - 3} more` : "");
+}
+
+// Install or repair the engine. With DolinTools / Contrary leftovers in the Steam
+// folder that means a Steam reset first, which deletes files, so it asks. Resolves
+// to null when the user says no.
+async function setUpEngine(btn, okMsg = "OpenSteamTool ready") {
+  if (!(window.__engineReset || []).length) return runEngineAction("install_engine", btn, okMsg);
+  $("#resetGateNames").textContent = resetNames();
+  if (!(await showConfirm("#resetGate", "#rsOkBtn", "#rsCancelBtn"))) return null;
+  return runEngineAction("install_engine", btn, okMsg, true);
 }
 
 // Defender blocked the PUA-flagged official OST and Tamper Protection blocks the
@@ -454,20 +472,21 @@ function initEngine() {
   window.__ostProgress = setEngineProgress;
   // Banner "Set it up"
   const bbtn = $("#engineBtn");
-  if (bbtn) bbtn.addEventListener("click", () => runEngineAction("install_engine", bbtn, "OpenSteamTool ready"));
+  if (bbtn) bbtn.addEventListener("click", () => setUpEngine(bbtn));
   // Engine tab buttons
   const ibtn = $("#ostInstallBtn"), ubtn = $("#ostUninstallBtn");
-  if (ibtn) ibtn.addEventListener("click", () => runEngineAction("install_engine", ibtn, "OpenSteamTool ready"));
+  if (ibtn) ibtn.addEventListener("click", () => setUpEngine(ibtn));
   if (ubtn) ubtn.addEventListener("click", async () => {
     if (!(await showConfirm())) return;
     runEngineAction("uninstall_engine", ubtn, "OpenSteamTool removed");
   });
 }
 
-// In-app yes/no sheet for uninstall (native confirm() shows the local address in its title).
-function showConfirm() {
+// In-app yes/no sheet (native confirm() shows the local address in its title).
+// Defaults to the uninstall one.
+function showConfirm(gateSel = "#confirmGate", okSel = "#cfOkBtn", noSel = "#cfCancelBtn") {
   return new Promise((resolve) => {
-    const gate = $("#confirmGate"), ok = $("#cfOkBtn"), no = $("#cfCancelBtn");
+    const gate = $(gateSel), ok = $(okSel), no = $(noSel);
     const close = (v) => { gate.hidden = true; ok.onclick = null; no.onclick = null; resolve(v); };
     ok.onclick = () => close(true);
     no.onclick = () => close(false);
@@ -552,6 +571,9 @@ function setUpdateProgress(p, m) {
 // matching notes once, then remembers the version so it never nags again. Add a
 // new entry here every release.
 const PATCH_NOTES = {
+  "1.0.38": [
+    "Set it up now works on a Steam folder that DolinTools or Contrary already set up. Their files never got replaced, so the setup kept failing. The app now offers to reset Steam first: Steam's program files are removed, Steam downloads a clean copy of itself, then the engine is installed. Your games, saves and login stay, and it always asks before doing it.",
+  ],
   "1.0.37": [
     "Fixed \"Enhanced DLL needed\" coming back after the DLL updated itself. Clicking Fix used to put the older version back, so you got the update popup again and went round in circles. The app now knows about the DLL's own updates and installs the newest one.",
   ],
@@ -743,7 +765,11 @@ async function startAutoRedeem(code) {
       // Auto-fix branches — run the fix, wait for Steam/engine to settle, then retry.
       if (r && r.engine_fix) {
         showEngineBanner(r.error || "Setting up OpenSteamTool. Approve the Windows prompt…");
-        await runEngineAction("install_engine", $("#engineBtn") || $("#ostInstallBtn"), "OpenSteamTool ready");
+        const done = await setUpEngine($("#engineBtn") || $("#ostInstallBtn"));
+        if (done === null) {
+          setResult(out, "err", "Setup was cancelled, so the code wasn't used. You can redeem it later.");
+          break;
+        }
         await waitForEngineReady();
         continue;
       }

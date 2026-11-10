@@ -277,6 +277,18 @@
     </div>
   </div>
 
+  <!-- steam reset confirm -->
+  <div class="update-gate" id="resetGate" hidden>
+    <div class="ug-card glass">
+      <div class="ug-icon tile-cherry"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.6-5.9M4 4v5h5"/></svg></div>
+      <h2>Reset Steam first?</h2>
+      <p>Files from another tool (<span id="resetGateNames"></span>) are in your Steam folder, and the engine can't be set up on top of them.</p>
+      <p>Steam will close, its program files get deleted and it downloads a clean copy of itself. Then the engine is installed. Your games, saves and login are kept. This takes a few minutes.</p>
+      <button class="btn primary" id="rsOkBtn"><span class="btn-label">Reset and set up</span></button>
+      <button class="btn secondary" id="rsCancelBtn"><span class="btn-label">Cancel</span></button>
+    </div>
+  </div>
+
   <!-- toast -->
   <div class="toast-wrap" id="toastWrap"></div>
 

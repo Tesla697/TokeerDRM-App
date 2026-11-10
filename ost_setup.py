@@ -19,6 +19,7 @@ import io
 import os
 import re
 import sys
+import stat
 import json
 import time
 import zipfile
@@ -89,6 +90,19 @@ _FOREIGN_MARKERS = (
     b"cloud_redirect", b"SteamTools", b"steamtools", b"stplug", b"LuaTools", b"luatools",
     b"steamui.com", b"stools.oss", b"Vale_SteamIPC", b"LumaCore",
 )
+
+# DolinTools and Contrary leave a setup in the Steam folder that installing on top
+# of never gets rid of, so Set it up kept failing for those users. When one of these
+# names shows up (in a file name or inside a proxy DLL) the install can do Lark's
+# reset first: wipe Steam's program files and let steam.exe download a clean copy.
+RESET_NAMES = ("dolintools", "contrary", "skytools")
+RESET_PROXIES = ("dwmapi.dll", "xinput1_4.dll", "version.dll", "hid.dll", "winhttp.dll", "dinput8.dll")
+# What the reset leaves alone: the library, the account data and steam.exe itself.
+# depotcache stays too, the manifests seeded there can't be downloaded again.
+RESET_KEEP_DIRS = ("appcache", "config", "depotcache", "steam", "steamapps", "userdata")
+RESET_KEEP_FILES = ("steam.exe",)
+# These put their files straight back if they are left running.
+RESET_PROCESSES = ("DolinTools.exe", "DolinToolsUpdater.exe", "DolinTools.Achievements.exe")
 
 # Marker we drop in the Steam folder recording the OST release tag we installed, so
 # we can tell (a) that WE set OST up here (→ a later breakage is a clobber to repair,
@@ -237,14 +251,18 @@ def steam_path():
     return None
 
 
-def _steam_running():
+def _process_running(name):
     try:
-        out = subprocess.run(["tasklist", "/fi", "imagename eq steam.exe"],
+        out = subprocess.run(["tasklist", "/fi", f"imagename eq {name}"],
                              capture_output=True, text=True, timeout=10,
                              creationflags=_NO_WINDOW).stdout.lower()
-        return "steam.exe" in out
+        return name.lower() in out
     except Exception:
         return False
+
+
+def _steam_running():
+    return _process_running("steam.exe")
 
 
 def _toml_points_at_stplugin(sp):
@@ -344,6 +362,29 @@ def _foreign_hooks(sp):
     return found
 
 
+def reset_needed(sp=None):
+    """Names of the DolinTools / Contrary leftovers in the Steam folder, [] if none."""
+    sp = sp or steam_path()
+    if not sp:
+        return []
+    try:
+        entries = os.listdir(sp)
+    except OSError:
+        return []
+    found = [e for e in entries if any(n in e.lower() for n in RESET_NAMES)]
+    for entry in entries:
+        if entry.lower() not in RESET_PROXIES or entry in found:
+            continue
+        try:
+            with open(os.path.join(sp, entry), "rb") as f:
+                data = f.read().lower()
+        except OSError:
+            continue
+        if any(n.encode() in data or n.encode("utf-16le") in data for n in RESET_NAMES):
+            found.append(entry)
+    return found
+
+
 def _restart_steam_if_hooked(sp, disabled):
     """A disabled hook DLL stays loaded in a running Steam until it restarts."""
     if any(n not in FOREIGN_CORES for n in disabled) and _steam_running():
@@ -382,6 +423,7 @@ def engine_status():
         "proxy_ok": proxy_ok,
         "toml_ok": toml_ok,
         "foreign": foreign,
+        "reset": reset_needed(sp),
         "ready": installed and toml_ok and proxy_ok and not foreign,
         "steam_running": _steam_running(),
     }
@@ -441,7 +483,10 @@ def ensure_engine():
     sp = st.get("steam_path")
     seen = installed_tag(sp)
     if not st.get("ready"):
-        return {"action": ("repair" if seen else "install"), "status": st,
+        # Leftovers that need the Steam reset are never repaired on our own: the
+        # reset deletes files, so the user has to click and confirm it.
+        auto = bool(seen) and not st.get("reset")
+        return {"action": ("repair" if auto else "install"), "status": st,
                 "installed_tag": seen, "latest_tag": None}
     latest = latest_release_tag()
     if latest and seen and latest != seen:
@@ -753,6 +798,110 @@ def _shutdown_steam(sp, progress=None, lo=0, hi=0):
 
 def _start_steam(sp):
     launch_as_desktop_user(os.path.join(sp, "steam.exe"))
+
+
+def _is_link(path):
+    """Junction or symlink. A recursive delete must never walk into one."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _wipe(path):
+    """Delete a file or a whole folder. Returns how many files stayed behind."""
+    if _is_link(path):
+        for remove in (os.remove, os.rmdir):
+            try:
+                remove(path)
+                return 0
+            except OSError:
+                pass
+        return 1
+    if os.path.isdir(path):
+        try:
+            names = os.listdir(path)
+        except OSError:
+            return 1
+        left = sum(_wipe(os.path.join(path, n)) for n in names)
+        try:
+            os.rmdir(path)
+        except OSError:
+            left = left or 1
+        return left
+    try:
+        os.chmod(path, stat.S_IWRITE)   # a read-only file won't delete on Windows
+        os.remove(path)
+        return 0
+    except OSError:
+        return 1
+
+
+def _reset_steam_files(sp):
+    """Lark's reset: delete everything in the Steam folder except the library, the
+    account data and steam.exe. Run with Steam closed. Returns how many files could
+    not be removed, or -1 if the folder doesn't look like Steam (nothing is touched)."""
+    root = os.path.abspath(sp).rstrip("\\/")
+    if not os.path.splitdrive(root)[1].strip("\\/"):
+        return -1   # a drive root
+    if not (os.path.isfile(os.path.join(root, "steam.exe"))
+            and os.path.isdir(os.path.join(root, "steamapps"))):
+        return -1
+    left = moved = 0
+    for name in os.listdir(root):
+        path = os.path.join(root, name)
+        if _is_link(path):
+            continue   # could point anywhere
+        keep = RESET_KEEP_DIRS if os.path.isdir(path) else RESET_KEEP_FILES
+        if name.lower() in keep:
+            continue
+        if os.path.isdir(os.path.join(path, "steamapps")):
+            continue   # a second game library someone put inside the Steam folder
+        stuck = _wipe(path)
+        if stuck and os.path.isfile(path):
+            # A DLL some process still has loaded can't be deleted but can be
+            # renamed, and under another name nothing loads it again.
+            try:
+                os.replace(path, os.path.join(root, f"tokeer-removed-{int(time.time())}-{moved}.old"))
+                moved += 1
+                stuck = 0
+            except OSError:
+                pass
+        left += stuck
+    return left
+
+
+def reset_steam(sp, progress=_noop, wait_s=900):
+    """Wipe Steam's program files and wait for steam.exe to put a clean copy back.
+    The engine goes with them, so the install has to run after this. Uses the first
+    half of the progress bar. Returns {ok, message}."""
+    progress(2, "Closing Steam…")
+    _shutdown_steam(sp, progress, lo=2, hi=8)
+    for name in ("steamwebhelper.exe",) + RESET_PROCESSES:
+        subprocess.run(["taskkill", "/f", "/im", name], capture_output=True, creationflags=_NO_WINDOW)
+    time.sleep(2)
+
+    progress(10, "Removing the old Steam files…")
+    left = _reset_steam_files(sp)
+    if left < 0:
+        return {"ok": False, "message": f"{sp} doesn't look like a Steam folder, so nothing was removed."}
+
+    waiting = "Steam is downloading a clean copy of itself…"
+    progress(16, waiting)
+    _start_steam(sp)
+    start = time.time()
+    while time.time() - start < wait_s:
+        # steamwebhelper only starts once the real client is unpacked and running.
+        if (all(os.path.exists(os.path.join(sp, f)) for f in ("steamclient64.dll", "steamui.dll"))
+                and _process_running("steamwebhelper.exe")):
+            time.sleep(8)
+            return {"ok": True, "left": left}
+        progress(16 + min(32, int((time.time() - start) / 6)), waiting)
+        time.sleep(3)
+    return {"ok": False, "message": "Steam is still downloading a clean copy of itself. "
+                                    "Wait until it opens, then click Set it up again."}
 
 
 def is_admin():
@@ -1165,14 +1314,24 @@ def uninstall_ost(progress=_noop):
                         if restored else "OpenSteamTool removed.")}
 
 
-def install_ost_custom(progress=_noop, fallback_zip=None, force=False):
+def install_ost_custom(progress=_noop, fallback_zip=None, force=False, reset=False):
     """Full OST install using our custom OpenSteamTool.dll as the core.
     Proxy DLLs (dwmapi.dll, xinput1_4.dll) come from the official OST release;
     the core (OpenSteamTool.dll) comes from our fork. Writes the custom marker.
-    Replaces install_ost() so the very first install already uses our DLL."""
+    Replaces install_ost() so the very first install already uses our DLL.
+
+    reset: if DolinTools / Contrary leftovers are in the Steam folder, reset Steam
+    first (see reset_steam). Only passed once the user has confirmed it."""
     sp = steam_path()
     if not sp:
         return {"ok": False, "message": "Steam not found. Install/run Steam first."}
+
+    if reset and reset_needed(sp):
+        res = reset_steam(sp, progress)
+        if not res.get("ok"):
+            return res
+        whole = progress
+        progress = lambda pct, msg: whole(50 + pct // 2, msg)
 
     dlls_present = (next((c for c in ENGINE_CORES if os.path.exists(os.path.join(sp, c))), None)
                     and all(os.path.exists(os.path.join(sp, d)) for d in ("dwmapi.dll", "xinput1_4.dll")))

@@ -52,7 +52,7 @@ try:
 except ImportError:
     SERVER_URLS = [SERVER_URL]
 APP_TITLE = "TokeerDRM"
-APP_VERSION = "1.0.37"                       # bump on every release
+APP_VERSION = "1.0.38"                       # bump on every release
 UPDATE_REPO = "luatools-dedivision/TokeerDRM-App"  # Forgejo repo whose latest release gates the app
 # Forgejo's own download links skip the CDN and crawl on some routes, so updates
 # come through the luastools.xyz edge mirror and fall back to Forgejo.
@@ -761,16 +761,21 @@ class Api:
                 st = {"ready": False, "installed": False}
             return {"action": "none", "status": st, "error": str(e)}
 
-    def install_engine(self) -> dict:
+    def install_engine(self, reset: bool = False) -> dict:
         """Install official OpenSteamTool. Needs admin (writes into Program Files +
         sets a Defender exclusion), so if we're not elevated, relaunch elevated via
-        a UAC prompt and wait."""
+        a UAC prompt and wait.
+
+        reset: the user agreed to a Steam reset first (DolinTools / Contrary
+        leftovers). Steam downloads itself again, so the helper gets far longer."""
         if not ost_setup.is_admin():
             try:
                 ost_setup.clear_progress()
                 ost_setup.clear_result()
-                _push_progress(8, "Approve the Windows prompt to install…")
-                ost_setup.relaunch_elevated("--install-engine", on_progress=_pump_engine_progress)
+                _push_progress(1 if reset else 8, "Approve the Windows prompt to install…")
+                ost_setup.relaunch_elevated("--reset-engine" if reset else "--install-engine",
+                                            timeout_s=1500 if reset else 240,
+                                            on_progress=_pump_engine_progress)
             except Exception as e:
                 return {"ok": False, "message": f"Administrator approval is required: {e}"}
             _push_progress(100, "Done")
@@ -807,6 +812,7 @@ class Api:
             return ost_setup.install_ost_custom(
                 progress=progress,
                 fallback_zip=resource_path("OpenSteamTool-Release.zip"),
+                reset=bool(reset),
             )
         except Exception as e:
             return {"ok": False, "message": str(e)}
@@ -1327,6 +1333,14 @@ if __name__ == "__main__":
     if "--install-engine" in sys.argv:
         try:
             ost_setup.write_result(ost_setup.install_ost_custom(progress=ost_setup.write_progress))
+        except Exception as exc:
+            ost_setup.write_result({"ok": False, "message": str(exc)})
+        finally:
+            ost_setup.write_progress(100, "Done")
+        sys.exit(0)
+    if "--reset-engine" in sys.argv:
+        try:
+            ost_setup.write_result(ost_setup.install_ost_custom(progress=ost_setup.write_progress, reset=True))
         except Exception as exc:
             ost_setup.write_result({"ok": False, "message": str(exc)})
         finally:
