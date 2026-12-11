@@ -33,6 +33,8 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _REPORT_RE = re.compile(r"D-Report\s+Code:\s*([A-Za-z0-9_-]*)", re.I)
 _CODE_RE = re.compile(r"^[A-Za-z0-9_-]{5,24}$")
 _ERR_MARK = "##LTERR## "
+_SENT_MARK = "##LTSENT##"
+CLAIM_URL = "https://luastools.xyz/report/claim"
 _BOILER_RE = re.compile(
     r"^\*{5,}$|^(Windows PowerShell transcript|Start time|End time|Username|RunAs User"
     r"|Configuration Name|Machine|Host Application|Process ID|PSVersion|PSEdition"
@@ -112,7 +114,24 @@ def _build_script(src, app_id, ticket, log_path):
         "}",
     ]
     if ticket:
+        # Devuvo's own Send-ReportToTicket waits up to 3 minutes for the bot before
+        # it goes on (Steam restart etc). The app follows the ticket itself, so
+        # just send the report and carry on.
+        src = src.replace("function Send-ReportToTicket {", "function Send-ReportToTicketWait {", 1)
         head += [
+            "function Send-ReportToTicket {",
+            "    param([string]$Code)",
+            "    if (-not $Code) { return }",
+            "    Write-Host \"`n[*] Sending your report to your ticket...\" -ForegroundColor Cyan",
+            "    try {",
+            f"        $b = [Text.Encoding]::UTF8.GetBytes((@{{ ticket = '{ticket}'; code = $Code }} | ConvertTo-Json -Compress))",
+            f"        $null = Invoke-RestMethod -Uri '{CLAIM_URL}' -Method Post -Body $b -ContentType 'application/json' -TimeoutSec 20",
+            f"        Write-Host ('{_SENT_MARK} ' + $Code)",
+            "        Write-Host '    [+] Sent to your ticket.' -ForegroundColor Green",
+            "    } catch {",
+            "        Write-Host \"    [-] Couldn't send it to your ticket automatically. Paste the code above in your ticket.\" -ForegroundColor Yellow",
+            "    }",
+            "}",
             "try {",
             "    $td = Join-Path $env:LOCALAPPDATA 'LuaToolsValidator'",
             "    New-Item -ItemType Directory -Force -Path $td | Out-Null",
@@ -159,8 +178,9 @@ def _read_lines(path):
 
 
 class _Run:
-    def __init__(self, ui):
+    def __init__(self, ui, ticket=None):
         self.ui = ui
+        self.ticket_token = ticket or ""
         self.code = None
         self.pending_code = False
         self.error = None
@@ -188,6 +208,11 @@ class _Run:
 
         if s.startswith(_ERR_MARK.strip()):
             self.error = s[len(_ERR_MARK.strip()):].strip()
+            return None
+        if s.startswith(_SENT_MARK):
+            sent = s[len(_SENT_MARK):].strip()
+            self.ticket_state = "sent"
+            self.ui("__valSent", self.ticket_token, sent or self.code or "")
             return None
 
         for rx in _SAVE_RES:
@@ -302,7 +327,7 @@ def run(text, ui, ticket=None):
 
 
 def _run(app_id, ticket, ui):
-    r = _Run(ui)
+    r = _Run(ui, ticket)
     r.progress(2, "Downloading the validator...")
     try:
         src = _fetch_script()

@@ -629,6 +629,7 @@ let valLinked = null;     // {appid, ticket}
 let valRunning = false;
 let valPreparing = false;
 let valFollowing = null;  // ticket token whose activation code we're waiting for
+let valFollowed = null;   // ticket this run already followed, so it isn't started twice
 
 function setValLinked(req) {
   valLinked = req && req.ticket ? req : null;
@@ -652,42 +653,66 @@ function lookupValName() {
 
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
-// Steam tickets: once the report passes, the bot mints the code and drops it on
-// the ticket's verdict. Pick it up and run the same auto-redeem the Redeem button uses.
+// Follows the ticket from the moment the report is sent, while the check is still
+// finishing (Steam restart etc). Shows the bot's answer, and on Steam tickets picks
+// up the code and applies it once the check is done.
 async function followTicketForCode(token, code) {
-  if (valFollowing === token) return;
-  code = String(code || "").toLowerCase();
+  if (!token || valFollowing === token) return;
   valFollowing = token;
+  valFollowed = token;
+  code = String(code || "").toLowerCase();
+  const steam = token.startsWith("v");
   const chip = $("#valTicket");
   const start = Date.now();
-  let lastState = "";
+  let shown = "";
+  const show = (key, kind, msg) => { if (shown !== key) { shown = key; setResult(chip, kind, msg); } };
   try {
     while (Date.now() - start < 10 * 60 * 1000 && valFollowing === token) {
       const v = await call("ticket_verdict", token).catch(() => ({ state: "offline" }));
-      if (v.activation) {
+      const ours = !v.code || !code || v.code === code;
+      if (steam && v.activation) {
+        if (valRunning) {
+          show("wait-run", "ok", "Your code is here. Applying it as soon as the check finishes…");
+          await sleep(700);
+          continue;
+        }
         setResult(chip, "ok", "Your ticket sent your code. Applying it and starting the game…");
         toast("Code received from your ticket", "ok");
-        await sleep(1200);
+        await sleep(600);
         startAutoRedeem(v.activation);
         return;
       }
-      const ours = !v.code || !code || v.code === code;
-      if ((v.state === "fail" || v.state === "closed") && ours) {
+      if (ours && v.state === "fail") {
+        const errs = (v.errors || []).map((e) => `<br>• ${esc(e)}`).join("");
+        setResult(chip, "err", esc(v.message || "Your ticket couldn't validate this report.") + errs);
+        toast("Your ticket rejected the report", "err");
+        showValLog(true);
+        return;
+      }
+      if (ours && v.state === "closed") {
         setResult(chip, "err", esc(v.message || "Your ticket stopped. Check it in Discord."));
         return;
-      } else if (v.state === "ok" && lastState !== "ok") {
-        setResult(chip, "", "Validated. Waiting for your ticket to send your code…");
       }
-      lastState = v.state;
-      await sleep(4000);
+      if (ours && v.state === "ok") {
+        if (!steam) {
+          setResult(chip, "ok", "Validated. Go back to Discord, your ticket moves on by itself.");
+          toast("Validated", "ok");
+          return;
+        }
+        show("ok", "ok", "Validated. Your ticket is making your code…");
+      } else {
+        show("pending", "", "Sent to your ticket. It's checking the report…");
+      }
+      await sleep(1500);
     }
     if (valFollowing === token)
-      setResult(chip, "", "Your code hasn't arrived here yet. Check your ticket in Discord and press Redeem in TokeerDRM there.");
+      setResult(chip, "", steam
+        ? "Your code hasn't arrived here yet. Check your ticket in Discord and press Redeem in TokeerDRM there."
+        : "No answer from your ticket yet. Check it in Discord, and paste the code there if nothing happened.");
   } finally {
     if (valFollowing === token) valFollowing = null;
   }
 }
-
 async function runValidation() {
   const btn = $("#valBtn"), input = $("#valInput");
   const out = $("#valResult"), ticket = $("#valTicket"), reveal = $("#valReveal");
@@ -699,13 +724,15 @@ async function runValidation() {
   }
   valRunning = true;
   valFollowing = null;
+  valFollowed = null;
+  window.__valSent = (token, sent) => followTicketForCode(token || linkTicket, sent);
   clearResult(out); clearResult(ticket);
   reveal.innerHTML = ""; reveal.dataset.code = "";
   $("#valLog").innerHTML = ""; showValLog(false); $("#valLogToggle").hidden = true;
   loading(btn, true); input.disabled = true;
   setValProgress(0, "Starting…");
-
   const linkTicket = valLinked && valLinked.appid === valAppId(text) ? valLinked.ticket : "";
+
   let r;
   try { r = await call("validate", text, linkTicket); }
   catch (e) { r = { ok: false, error: String(e) }; }
@@ -718,7 +745,7 @@ async function runValidation() {
     showValCode(r.code);
     if (!r.linked) {
       setResult(ticket, "", "This run wasn't linked to a ticket, so paste the code in your ticket. If you paste the whole command from your ticket next time, the code goes to your ticket by itself.");
-    } else if (r.ticket_token && r.ticket_token.startsWith("v") && r.ticket !== "fail" && r.ticket !== "closed") {
+    } else if (r.ticket === "sent" && valFollowed !== r.ticket_token) {
       followTicketForCode(r.ticket_token, r.code);
     }
   } else {
