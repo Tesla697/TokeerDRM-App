@@ -25,6 +25,7 @@ import requests
 import ost_setup
 import save_watchdog
 import save_vault
+import validator
 
 try:
     import webview
@@ -52,7 +53,7 @@ try:
 except ImportError:
     SERVER_URLS = [SERVER_URL]
 APP_TITLE = "TokeerDRM"
-APP_VERSION = "1.0.38"                       # bump on every release
+APP_VERSION = "1.0.39"                     # bump on every release
 UPDATE_REPO = "luatools-dedivision/TokeerDRM-App"  # Forgejo repo whose latest release gates the app
 # Forgejo's own download links skip the CDN and crawl on some routes, so updates
 # come through the luastools.xyz edge mirror and fall back to Forgejo.
@@ -83,6 +84,7 @@ WINDOW = None  # set in main(); lets the API push install progress to the UI
 # ---------------------------------------------------------------------------
 URI_SCHEME = "tokeerdrm"
 PENDING_CODE_FILE = os.path.join(tempfile.gettempdir(), "tokeerdrm_pending_code.txt")
+PENDING_VALIDATE_FILE = os.path.join(tempfile.gettempdir(), "tokeerdrm_pending_validate.json")
 _SINGLE_INSTANCE_HANDLE = None  # keep the mutex handle alive for the process lifetime
 
 
@@ -127,6 +129,25 @@ def _code_from_argv(argv) -> str | None:
     return None
 
 
+def _validate_from_argv(argv) -> dict | None:
+    """{appid, ticket} out of a tokeerdrm://validate?appid=..&ticket=.. argument.
+    The ticket command's setup script opens the app this way."""
+    for a in argv:
+        if not a or not a.lower().startswith(URI_SCHEME + "://validate"):
+            continue
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(a).query)
+            app_id = "".join(c for c in (qs.get("appid") or [""])[0] if c.isdigit())[:10]
+            ticket = (qs.get("ticket") or [""])[0].strip().lower()
+            if not validator.TICKET_RE.fullmatch(ticket):
+                ticket = ""
+            if app_id:
+                return {"appid": app_id, "ticket": ticket}
+        except Exception:
+            pass
+    return None
+
+
 def _acquire_single_instance() -> bool:
     """True if we're the first/primary instance. A named Win32 mutex survives for
     the life of the process; a second launch sees ERROR_ALREADY_EXISTS (183)."""
@@ -158,12 +179,40 @@ def _deliver_code_to_ui(code: str) -> None:
         pass
 
 
+def _deliver_validate_to_ui(req: dict) -> None:
+    if WINDOW is None:
+        return
+    try:
+        try: WINDOW.restore()
+        except Exception: pass
+        try: WINDOW.show()
+        except Exception: pass
+        WINDOW.evaluate_js(
+            f"window.__ostIncomingValidate && window.__ostIncomingValidate({json.dumps(req)})")
+    except Exception:
+        pass
+
+
 def _watch_pending_codes() -> None:
     """Primary-instance watcher: a second launch (from a fresh deep-link click while
     the app is already open) drops the code in PENDING_CODE_FILE; pick it up and run it."""
     def worker():
         while True:
             try:
+                if os.path.exists(PENDING_VALIDATE_FILE):
+                    raw = ""
+                    try:
+                        with open(PENDING_VALIDATE_FILE, "r", encoding="utf-8") as f:
+                            raw = f.read()
+                    finally:
+                        try: os.remove(PENDING_VALIDATE_FILE)
+                        except OSError: pass
+                    try:
+                        req = json.loads(raw)
+                    except ValueError:
+                        req = None
+                    if isinstance(req, dict) and req.get("appid"):
+                        _deliver_validate_to_ui(req)
                 if os.path.exists(PENDING_CODE_FILE):
                     code = ""
                     try:
@@ -973,6 +1022,24 @@ class Api:
             pass
         return {"name": ""}
 
+    def ticket_verdict(self, ticket: str) -> dict:
+        return validator.ticket_verdict(ticket)
+
+    def validate(self, text: str, ticket: str = "") -> dict:
+        """LuaTools Validator: run Devuvo.ps1 for an AppID or a pasted ticket command."""
+        def ui(fn, *args):
+            if WINDOW is None:
+                return
+            try:
+                params = ", ".join(json.dumps(a) for a in args)
+                WINDOW.evaluate_js(f"window.{fn} && window.{fn}({params})")
+            except Exception:
+                pass
+        try:
+            return validator.run(text, ui, ticket)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     def generate(self, app_id: str, max_uses: int = 1) -> dict:
         """Extract the owner's tickets and mint a shareable code."""
         app_id = "".join(c for c in str(app_id) if c.isdigit())
@@ -1245,7 +1312,7 @@ def _ensure_webview2() -> bool:
     return _webview2_installed()
 
 
-def main(initial_code=None) -> None:
+def main(initial_code=None, initial_validate=None) -> None:
     if sys.platform == "win32" and not _ensure_webview2():
         _msgbox("TokeerDRM",
                 "WebView2 is required to run TokeerDRM.\nInstall it and reopen the app.")
@@ -1288,6 +1355,13 @@ def main(initial_code=None) -> None:
             window.events.loaded += _deliver_initial
         except Exception:
             threading.Timer(2.5, lambda: _deliver_code_to_ui(initial_code)).start()
+    if initial_validate:
+        def _validate_initial(*_a):
+            threading.Timer(1.6, lambda: _deliver_validate_to_ui(initial_validate)).start()
+        try:
+            window.events.loaded += _validate_initial
+        except Exception:
+            threading.Timer(2.5, lambda: _deliver_validate_to_ui(initial_validate)).start()
 
     def _blank_watchdog():
         time.sleep(30)
@@ -1405,6 +1479,7 @@ if __name__ == "__main__":
     # the ~1s handover both processes are alive, so we must NOT let the guard treat
     # the fresh copy as a duplicate and exit it.
     _incoming_code = _code_from_argv(sys.argv[1:])
+    _incoming_validate = _validate_from_argv(sys.argv[1:])
     _relaunched = "--relaunched" in sys.argv
     _is_primary = _acquire_single_instance()   # always grab/hold the mutex handle
     if not _relaunched and not _is_primary:
@@ -1416,10 +1491,16 @@ if __name__ == "__main__":
                     _f.write(_incoming_code)
             except Exception:
                 pass
+        if _incoming_validate:
+            try:
+                with open(PENDING_VALIDATE_FILE, "w", encoding="utf-8") as _f:
+                    json.dump(_incoming_validate, _f)
+            except Exception:
+                pass
         sys.exit(0)
 
     try:
-        main(initial_code=_incoming_code)
+        main(initial_code=_incoming_code, initial_validate=_incoming_validate)
     except Exception as exc:
         log_path = os.path.join(tempfile.gettempdir(), "TokeerDRM_error.log")
         try:

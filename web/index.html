@@ -195,6 +195,47 @@
           <div class="result" id="ostResult"></div>
         </div>
 
+        <!-- VALIDATE (LuaTools Validator) -->
+        <div class="panel" data-panel="validate">
+          <div class="panel-head">
+            <span class="hero-tile"><svg viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+            <div>
+              <h2 class="panel-title">Validate a game</h2>
+              <p class="panel-sub">Paste the command from your ticket, or type the game's Steam AppID. This checks your game and Steam setup and gives you a <strong>D-Report code</strong> for your ticket.</p>
+            </div>
+          </div>
+
+          <div class="fields">
+            <label class="field">
+              <span class="field-label">Ticket command or AppID</span>
+              <input class="input" id="valInput" placeholder="e.g. 3321460" spellcheck="false" autocomplete="off" />
+              <span class="game-name" id="valGameName"></span>
+            </label>
+          </div>
+          <div class="val-linked" id="valLinked" hidden>
+            <svg viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>
+            Linked to your ticket. The result goes there by itself.
+          </div>
+          <p class="hint" id="valHint">Windows asks for administrator access once. Steam may close and reopen during the check. That's normal.</p>
+
+          <button class="btn primary block" id="valBtn">
+            <span class="btn-label">Run validation</span>
+            <span class="spinner"></span>
+          </button>
+
+          <div class="eb-progress" id="valProgress" hidden>
+            <div class="eb-track"><div class="eb-bar" id="valBar"></div></div>
+            <span class="eb-pct" id="valPct">0%</span>
+          </div>
+
+          <div class="codeReveal" id="valReveal"></div>
+          <div class="result" id="valTicket"></div>
+          <div class="result" id="valResult"></div>
+
+          <button class="val-log-toggle" id="valLogToggle" hidden>Show log</button>
+          <div class="val-log" id="valLog" hidden></div>
+        </div>
+
       </section>
     </div>
   </main>
@@ -213,6 +254,10 @@
     <button class="tab" data-tab="engine">
       <svg viewBox="0 0 24 24"><path d="M4 21v-6M4 11V3M12 21v-9M12 8V3M20 21v-4M20 13V3M1 15h6M9 8h6M17 17h6"/></svg>
       <span>Engine</span>
+    </button>
+    <button class="tab" data-tab="validate">
+      <svg viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+      <span>Validate</span>
     </button>
   </nav>
 

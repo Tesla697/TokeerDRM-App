@@ -556,6 +556,253 @@ function initDllFix() {
   });
 }
 
+// ── validate (LuaTools Validator) ──────────────────────────────────────────────
+const COPY_SVG = `<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>`;
+const VAL_HINT = "Windows asks for administrator access once. Steam may close and reopen during the check. That's normal.";
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function valAppId(text) {
+  const t = (text || "").trim();
+  if (/^\d{1,10}$/.test(t)) return t;
+  const m = t.match(/\$AppID\s*=\s*['"]?(\d{1,10})/i);
+  return m ? m[1] : "";
+}
+
+function setValProgress(p, m) {
+  $("#valProgress").hidden = false;
+  $("#valBar").style.width = `${p}%`;
+  $("#valPct").textContent = `${p}%`;
+  if (m) $("#valHint").textContent = m;
+}
+
+function valLog(lines) {
+  const box = $("#valLog");
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
+  for (const [text, kind] of lines) {
+    const el = document.createElement("span");
+    el.className = "ln" + (kind ? " " + kind : "");
+    el.textContent = text;
+    box.appendChild(el);
+  }
+  $("#valLogToggle").hidden = false;
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function showValLog(on) {
+  $("#valLog").hidden = !on;
+  $("#valLogToggle").textContent = on ? "Hide log" : "Show log";
+  if (on) { const b = $("#valLog"); b.scrollTop = b.scrollHeight; }
+}
+
+function showValCode(code) {
+  const reveal = $("#valReveal");
+  if (reveal.dataset.code === code) return;
+  reveal.dataset.code = code;
+  const chars = [...code].map((c, i) => `<span style="--i:${i}">${esc(c)}</span>`).join("");
+  reveal.innerHTML = `
+    <div class="code-card">
+      <span class="code-val${code.length > 10 ? " long" : ""}">${chars}</span>
+      <button class="copy-btn" id="valCopyBtn">${COPY_SVG} Copy</button>
+    </div>
+    <div class="code-meta">D-Report code · paste this in your ticket</div>`;
+  const cb = $("#valCopyBtn");
+  cb.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(code); } catch {}
+    cb.classList.add("done");
+    cb.innerHTML = `<svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg> Copied`;
+    setTimeout(() => { cb.classList.remove("done"); cb.innerHTML = `${COPY_SVG} Copy`; }, 1400);
+  });
+  toast("D-Report ready", "ok");
+  requestAnimationFrame(() => burstFrom(reveal.firstElementChild, 18));
+}
+
+function showValTicket(state, msg) {
+  const el = $("#valTicket");
+  const kind = state === "ok" ? "ok" : (state === "fail" || state === "closed") ? "err" : "";
+  setResult(el, kind, esc(msg));
+  if (state === "ok") toast("Validated", "ok");
+  if (state === "fail") { toast("Your ticket rejected the report", "err"); showValLog(true); }
+}
+
+// Ticket the current run belongs to when the app was opened by the ticket command.
+let valLinked = null;     // {appid, ticket}
+let valRunning = false;
+let valPreparing = false;
+let valFollowing = null;  // ticket token whose activation code we're waiting for
+
+function setValLinked(req) {
+  valLinked = req && req.ticket ? req : null;
+  const chip = $("#valLinked");
+  chip.hidden = !valLinked;
+}
+
+function lookupValName() {
+  const input = $("#valInput"), label = $("#valGameName");
+  label.classList.remove("show"); label.textContent = "";
+  clearTimeout(lookupValName.t);
+  const id = valAppId(input.value);
+  if (id.length < 3) return;
+  lookupValName.t = setTimeout(async () => {
+    try {
+      const r = await call("app_name", id);
+      if (r.name && valAppId(input.value) === id) { label.textContent = r.name; label.classList.add("show"); }
+    } catch {}
+  }, 450);
+}
+
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+// Steam tickets: once the report passes, the bot mints the code and drops it on
+// the ticket's verdict. Pick it up and run the same auto-redeem the Redeem button uses.
+async function followTicketForCode(token, code) {
+  if (valFollowing === token) return;
+  code = String(code || "").toLowerCase();
+  valFollowing = token;
+  const chip = $("#valTicket");
+  const start = Date.now();
+  let lastState = "";
+  try {
+    while (Date.now() - start < 10 * 60 * 1000 && valFollowing === token) {
+      const v = await call("ticket_verdict", token).catch(() => ({ state: "offline" }));
+      if (v.activation) {
+        setResult(chip, "ok", "Your ticket sent your code. Applying it and starting the game…");
+        toast("Code received from your ticket", "ok");
+        await sleep(1200);
+        startAutoRedeem(v.activation);
+        return;
+      }
+      const ours = !v.code || !code || v.code === code;
+      if ((v.state === "fail" || v.state === "closed") && ours) {
+        setResult(chip, "err", esc(v.message || "Your ticket stopped. Check it in Discord."));
+        return;
+      } else if (v.state === "ok" && lastState !== "ok") {
+        setResult(chip, "", "Validated. Waiting for your ticket to send your code…");
+      }
+      lastState = v.state;
+      await sleep(4000);
+    }
+    if (valFollowing === token)
+      setResult(chip, "", "Your code hasn't arrived here yet. Check your ticket in Discord and press Redeem in TokeerDRM there.");
+  } finally {
+    if (valFollowing === token) valFollowing = null;
+  }
+}
+
+async function runValidation() {
+  const btn = $("#valBtn"), input = $("#valInput");
+  const out = $("#valResult"), ticket = $("#valTicket"), reveal = $("#valReveal");
+  const text = input.value.trim();
+  if (valRunning || valPreparing) return;
+  if (!valAppId(text)) {
+    setResult(out, "err", "Enter the game's Steam AppID, or paste the command from your ticket.");
+    return;
+  }
+  valRunning = true;
+  valFollowing = null;
+  clearResult(out); clearResult(ticket);
+  reveal.innerHTML = ""; reveal.dataset.code = "";
+  $("#valLog").innerHTML = ""; showValLog(false); $("#valLogToggle").hidden = true;
+  loading(btn, true); input.disabled = true;
+  setValProgress(0, "Starting…");
+
+  const linkTicket = valLinked && valLinked.appid === valAppId(text) ? valLinked.ticket : "";
+  let r;
+  try { r = await call("validate", text, linkTicket); }
+  catch (e) { r = { ok: false, error: String(e) }; }
+
+  valRunning = false;
+  loading(btn, false); input.disabled = false;
+  $("#valHint").textContent = VAL_HINT;
+  setTimeout(() => { $("#valProgress").hidden = true; $("#valBar").style.width = "0%"; }, 900);
+  if (r && r.ok) {
+    showValCode(r.code);
+    if (!r.linked) {
+      setResult(ticket, "", "This run wasn't linked to a ticket, so paste the code in your ticket. If you paste the whole command from your ticket next time, the code goes to your ticket by itself.");
+    } else if (r.ticket_token && r.ticket_token.startsWith("v") && r.ticket !== "fail" && r.ticket !== "closed") {
+      followTicketForCode(r.ticket_token, r.code);
+    }
+  } else {
+    setResult(out, "err", esc((r && r.error) || "Validation failed."));
+    toast("Validation failed", "err");
+    if (!$("#valLogToggle").hidden) showValLog(true);
+  }
+}
+
+// Opened by the ticket command (tokeerdrm://validate?appid=..&ticket=..).
+window.__valReady = false;
+window.__valPending = null;
+window.__ostIncomingValidate = function (req) {
+  if (!req || !req.appid) return;
+  if (!window.__valReady) { window.__valPending = req; return; }
+  startLinkedValidation(req);
+};
+
+// The check fails on a Steam ticket without OpenSteamTool, so set it up first.
+async function ensureEngineForTicket() {
+  const chip = $("#valTicket");
+  for (let i = 0; i < 60 && window.__engineBusy; i++) await sleep(2000);
+  let s = null;
+  try { s = await call("engine_status"); } catch { return true; }
+  if (s && s.ready) return true;
+  setResult(chip, "", "Setting up OpenSteamTool first. Click Yes on the Windows prompt…");
+  const done = await setUpEngine($("#engineBtn") || $("#ostInstallBtn"));
+  if (done === null) {
+    setResult(chip, "err", "Setup was cancelled. Set up OpenSteamTool, then press Run validation.");
+    return false;
+  }
+  const start = Date.now();
+  while (Date.now() - start < 90000) {
+    try { s = await call("engine_status"); if (s && s.ready) break; } catch {}
+    await sleep(3000);
+  }
+  clearResult(chip);
+  return true;
+}
+
+async function startLinkedValidation(req) {
+  const tab = $('.tab[data-tab="validate"]');
+  if (tab) tab.click();
+  if (valRunning || valPreparing) { toast("A validation is already running", "err"); return; }
+  if (!$("#updateGate").hidden) return;
+  const input = $("#valInput"), btn = $("#valBtn");
+  input.value = req.appid;
+  setValLinked(req);
+  lookupValName();
+  if (req.ticket && req.ticket.startsWith("v")) {
+    valPreparing = true;
+    loading(btn, true); input.disabled = true;
+    let ok = true;
+    try { ok = await ensureEngineForTicket(); } finally {
+      valPreparing = false;
+      loading(btn, false); input.disabled = false;
+    }
+    if (!ok) return;
+  }
+  runValidation();
+}
+
+function initValidate() {
+  window.__valProgress = setValProgress;
+  window.__valLog = valLog;
+  window.__valCode = showValCode;
+  window.__valTicket = showValTicket;
+
+  const btn = $("#valBtn"), input = $("#valInput");
+  $("#valLogToggle").addEventListener("click", () => showValLog($("#valLog").hidden));
+
+  input.addEventListener("input", () => {
+    if (valLinked && valAppId(input.value) !== valLinked.appid) setValLinked(null);
+    lookupValName();
+  });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") btn.click(); });
+  btn.addEventListener("click", runValidation);
+}
+
+function markValidateReady() {
+  window.__valReady = true;
+  if (window.__valPending) { const p = window.__valPending; window.__valPending = null; startLinkedValidation(p); }
+}
+
 // ── force update ──────────────────────────────────────────────────────────────
 // Progress sink for the in-app updater (Python pushes here via __updProgress).
 function setUpdateProgress(p, m) {
@@ -571,6 +818,11 @@ function setUpdateProgress(p, m) {
 // matching notes once, then remembers the version so it never nags again. Add a
 // new entry here every release.
 const PATCH_NOTES = {
+  "1.0.39": [
+    "The LuaTools Validator is now part of this app, in the new Validate tab. You don't need the separate Validator app anymore.",
+    "The command in your ticket now opens TokeerDRM and checks your game by itself. For Steam games it also grabs your code from the ticket, applies it and starts the game, so running that one command is all you do.",
+    "You can still paste the ticket command (or just the game's AppID) into the Validate tab and press Run validation yourself.",
+  ],
   "1.0.38": [
     "Set it up now works on a Steam folder that DolinTools or Contrary already set up. Their files never got replaced, so the setup kept failing. The app now offers to reset Steam first: Steam's program files are removed, Steam downloads a clean copy of itself, then the engine is installed. Your games, saves and login stay, and it always asks before doing it.",
   ],
@@ -937,8 +1189,9 @@ whenReady(() => {
   initGenerate();
   initEngine();
   initDllFix();
+  initValidate();
   setRedeemEnabled(false);  // lock redeem until the engine check confirms (refreshEngine flips it)
-  checkUpdate();            // force-update gate
+  checkUpdate().finally(markValidateReady);  // force-update gate, then any ticket-command validation
   refreshStatus();
   refreshEngine().then(checkDllStatus);
   // The UI is ready — run any code that arrived via deep link before boot finished.
