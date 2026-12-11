@@ -338,6 +338,25 @@ def _current_steam_id() -> str:
         return ""
 
 
+_FLOW_LOG = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "TokeerDRM", "flow.log")
+
+
+def _flow(msg: str) -> None:
+    """Timestamps for the ticket hand-off (check -> code -> apply -> launch)."""
+    try:
+        os.makedirs(os.path.dirname(_FLOW_LOG), exist_ok=True)
+        if os.path.isfile(_FLOW_LOG) and os.path.getsize(_FLOW_LOG) > 512 * 1024:
+            os.remove(_FLOW_LOG)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+        with open(_FLOW_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{stamp}  {msg}\n")
+    except Exception:
+        pass
+
+
+validator.flow = _flow
+
+
 def _machine_guid() -> str:
     """This machine's Windows MachineGuid, or "".
 
@@ -1025,6 +1044,9 @@ class Api:
     def ticket_verdict(self, ticket: str) -> dict:
         return validator.ticket_verdict(ticket)
 
+    def flow_log(self, msg: str) -> None:
+        _flow("ui: " + str(msg)[:300])
+
     def validate(self, text: str, ticket: str = "") -> dict:
         """LuaTools Validator: run Devuvo.ps1 for an AppID or a pasted ticket command."""
         def ui(fn, *args):
@@ -1108,6 +1130,7 @@ class Api:
         code = (code or "").strip().upper()
         if len(code) != 6:
             return {"ok": False, "error": "Enter the 6-character code."}
+        _flow(f"redeem {code}: start")
 
         # Gate on the engine: a Denuvo ticket only applies when OpenSteamTool is active
         # AND pointed at the library (toml → config\stplug-in). If it isn't, writing the
@@ -1126,6 +1149,7 @@ class Api:
                 msg = "OpenSteamTool isn't set up yet — finish setup/repair on the Engine tab, then redeem."
             else:
                 msg = "OpenSteamTool isn't installed — install it on the Engine tab, then redeem."
+            _flow("redeem: blocked, engine not ready")
             return {"ok": False, "error": msg, "engine_fix": True, "engine": st}
 
         # Gate on custom DLL — don't burn a one-use code on a session that may give
@@ -1137,9 +1161,11 @@ class Api:
         except Exception:
             ds = None
         if ds and ds.get("needs_fix"):
+            _flow("redeem: blocked, dll needs fix")
             return {"ok": False, "dll_fix": True,
                     "error": "Installing the enhanced DLL — Steam will restart. Once it's back, redeem your code again."}
         if ds and ds.get("needs_update"):
+            _flow("redeem: blocked, dll needs update")
             return {"ok": False, "dll_fix": True,
                     "error": "Updating the enhanced DLL — Steam will restart. Once it's back, redeem your code again."}
 
@@ -1153,14 +1179,18 @@ class Api:
         except Exception:
             cs = None
         if cs and cs.get("supported") and cs.get("available") and not cs.get("enabled"):
+            _flow("redeem: blocked, cloud saves off")
             return {"ok": False, "cloud_fix": True,
                     "error": "Turn on cloud saves first so your game progress is protected — "
                              "click Apply, choose Enable, then redeem once Steam is back."}
 
+        _flow("redeem: checks passed")
         try:
             status, data = _server_post("/drm/redeem", {"code": code, "hwid": _machine_guid()})
         except Exception as e:
+            _flow(f"redeem: server unreachable {e!r}")
             return {"ok": False, "error": f"Server unreachable: {e}"}
+        _flow(f"redeem: server answered {status}")
 
         if status != 200 or not data.get("success"):
             return {"ok": False, "error": data.get("reason") or data.get("error") or f"Server error {status}"}
@@ -1179,6 +1209,7 @@ class Api:
             _write_registry(app_id, appticket, eticket)
         except Exception as e:
             return {"ok": False, "error": f"Registry write failed: {e}"}
+        _flow("redeem: registry written")
 
         # The ticket must also be in the registry of the Windows account Steam runs
         # as. On a standard account an admin password can put the app or Steam on
@@ -1200,6 +1231,7 @@ class Api:
         owner = _appticket_owner_steamid(appticket)
         if owner:
             _LAST_ACTIVATION[app_id] = owner
+        _flow("redeem: other accounts done")
 
         # Arm the save carry-over now, whether the user launches from the one-click
         # flow (run_game) or manually from Steam. It re-signs the save onto this
@@ -1210,6 +1242,7 @@ class Api:
             # Everything else: saves kept per SteamID move to the new id. Done
             # before returning so the one-click launch can't race the copy.
             save_vault.carry_over(app_id, prev_sid, owner, ui=_push_save)
+        _flow("redeem: saves done")
 
         return {
             "ok": True,
@@ -1223,6 +1256,7 @@ class Api:
         app_id = "".join(c for c in str(app_id) if c.isdigit())
         if not app_id:
             return {"ok": False, "error": "No app id to launch."}
+        _flow(f"run_game {app_id}")
         # Capcom RE Engine games sign saves to the activation account, so a new
         # activation rejects the old save. The watchdog re-signs it first and then
         # launches the game itself, so hand off to it instead of launching here

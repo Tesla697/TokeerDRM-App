@@ -56,6 +56,7 @@ _MILESTONES = (
 )
 
 _busy = threading.Lock()
+flow = lambda msg: None  # tokeer_drm points this at its timing log
 
 
 def parse_input(text):
@@ -103,6 +104,7 @@ def _build_script(src, app_id, ticket, log_path):
         "$ErrorActionPreference = 'Continue'",
         f"try {{ Start-Transcript -LiteralPath {_ps_quote(log_path)} -Force | Out-Null }} catch {{}}",
         "$env:LUATOOLS_APP_MODE = '1'",
+        "$env:TOKEERDRM_APP = '1'",
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
         f"$AppID = '{app_id}'",
         "function Show-LuaError {",
@@ -212,6 +214,7 @@ class _Run:
         if s.startswith(_SENT_MARK):
             sent = s[len(_SENT_MARK):].strip()
             self.ticket_state = "sent"
+            flow("check: report sent to ticket")
             self.ui("__valSent", self.ticket_token, sent or self.code or "")
             return None
 
@@ -352,6 +355,7 @@ def _run(app_id, ticket, ui):
         _cleanup(script_path)
         return {"ok": False, "error": "Validation needs administrator access. Click Yes on the Windows prompt and try again."}
     r.progress(6, "Checking your game and Steam setup...")
+    flow(f"check {app_id}: started" + (" (linked)" if ticket else ""))
 
     k32 = ctypes.windll.kernel32
     done_lines = 0
@@ -379,6 +383,7 @@ def _run(app_id, ticket, ui):
         k32.CloseHandle(handle)
         _cleanup(script_path)
 
+    flow("check: process exited" + (" (timed out)" if timed_out else ""))
     if timed_out:
         ui("__valLog", [["Still running after 30 minutes, stopped watching it.", "err"]])
     r.progress(100, "Done")

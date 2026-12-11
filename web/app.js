@@ -652,6 +652,7 @@ function lookupValName() {
 }
 
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const flow = (m) => { if (API) Promise.resolve(call("flow_log", m)).catch(() => {}); };
 
 // Follows the ticket from the moment the report is sent, while the check is still
 // finishing (Steam restart etc). Shows the bot's answer, and on Steam tickets picks
@@ -671,11 +672,13 @@ async function followTicketForCode(token, code) {
       const v = await call("ticket_verdict", token).catch(() => ({ state: "offline" }));
       const ours = !v.code || !code || v.code === code;
       if (steam && v.activation) {
+        if (flow.seen !== token) { flow.seen = token; flow(`code ${v.activation} seen` + (valRunning ? ", check still running" : "")); }
         if (valRunning) {
           show("wait-run", "ok", "Your code is here. Applying it as soon as the check finishes…");
           await sleep(700);
           continue;
         }
+        flow("applying code");
         setResult(chip, "ok", "Your ticket sent your code. Applying it and starting the game…");
         toast("Code received from your ticket", "ok");
         await sleep(600);
@@ -736,6 +739,7 @@ async function runValidation() {
   let r;
   try { r = await call("validate", text, linkTicket); }
   catch (e) { r = { ok: false, error: String(e) }; }
+  flow("check returned to the page");
 
   valRunning = false;
   loading(btn, false); input.disabled = false;
@@ -1024,8 +1028,10 @@ async function startAutoRedeem(code) {
     for (let attempt = 0; attempt < 4; attempt++) {
       setResult(out, "", "Applying your code…");
       let r;
+      flow(`auto redeem attempt ${attempt + 1}`);
       try { r = await call("redeem", clean); }
       catch (e) { setResult(out, "err", String(e)); break; }
+      flow("redeem result: " + (r && r.ok ? "ok" : r && r.engine_fix ? "engine fix" : r && r.dll_fix ? "dll fix" : r && r.cloud_fix ? "cloud fix" : "error " + ((r && r.error) || "")));
 
       if (r && r.ok && r.warning) {
         setResult(out, "err", r.warning);
@@ -1050,6 +1056,7 @@ async function startAutoRedeem(code) {
           break;
         }
         await waitForEngineReady();
+        flow("engine fix done");
         continue;
       }
       if (r && r.dll_fix) {
@@ -1057,6 +1064,7 @@ async function startAutoRedeem(code) {
         const b = $("#dllFixBtn"); if (b) b.click();
         await new Promise((res) => setTimeout(res, 4000));  // let the swap + Steam restart begin
         await waitForEngineReady();
+        flow("dll fix done");
         continue;
       }
       if (r && r.cloud_fix) {

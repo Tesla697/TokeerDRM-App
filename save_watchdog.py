@@ -405,10 +405,99 @@ def _backup(files: list, app_dir: str, report) -> None:
         report.note("backup failed: %r" % e)
 
 
+def _process_paths() -> list:
+    """(pid, exe path) for every process we can query. Straight from the Win32 API:
+    asking PowerShell/CIM for the same list takes about 10 seconds."""
+    import ctypes
+    from ctypes import wintypes
+    k32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD,
+                                               wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    count = 4096
+    while True:
+        pids = (wintypes.DWORD * count)()
+        got = wintypes.DWORD()
+        if not psapi.EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(got)):
+            raise OSError("EnumProcesses failed")
+        if got.value < ctypes.sizeof(pids):
+            break
+        count *= 2
+    out = []
+    buf = ctypes.create_unicode_buffer(32768)
+    for pid in pids[:got.value // ctypes.sizeof(wintypes.DWORD)]:
+        if not pid:
+            continue
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            continue
+        try:
+            size = wintypes.DWORD(len(buf))
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                out.append((pid, buf.value))
+        finally:
+            k32.CloseHandle(h)
+    return out
+
+
+def running_names() -> set:
+    """Lower-case exe names of every running process, like tasklist shows them
+    (elevated and protected ones included), without starting tasklist."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _Entry(ctypes.Structure):
+                _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                            ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                            ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                            ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                            ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+            k32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_Entry))
+            k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_Entry))
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+            if snap and snap != wintypes.HANDLE(-1).value:
+                try:
+                    e = _Entry()
+                    e.dwSize = ctypes.sizeof(e)
+                    names = set()
+                    ok = k32.Process32FirstW(snap, ctypes.byref(e))
+                    while ok:
+                        names.add(e.szExeFile.lower())
+                        ok = k32.Process32NextW(snap, ctypes.byref(e))
+                    if names:
+                        return names
+                finally:
+                    k32.CloseHandle(snap)
+        except Exception:
+            pass
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
+                            text=True, timeout=30, creationflags=_NO_WINDOW).stdout or ""
+    except Exception:
+        return set()
+    return {line.split('","')[0].strip('"').lower() for line in out.splitlines() if line}
+
+
 def _game_procs(install_dir: str) -> list:
     """PIDs of running processes whose exe lives under the game's install dir."""
     if not install_dir:
         return []
+    if sys.platform == "win32":
+        try:
+            prefix = os.path.normcase(os.path.abspath(install_dir)).rstrip("\\/") + os.sep
+            return [pid for pid, path in _process_paths()
+                    if os.path.normcase(path).startswith(prefix)]
+        except Exception:
+            pass
     ps = (
         "Get-CimInstance Win32_Process | "
         "Where-Object { $_.ExecutablePath -like '%s\\*' } | "
@@ -439,13 +528,7 @@ def _running_images(install_dir: str) -> set:
     names = _root_exes(install_dir)
     if not names:
         return set()
-    try:
-        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
-                            text=True, timeout=30, creationflags=_NO_WINDOW).stdout or ""
-    except Exception:
-        return set()
-    running = {line.split('","')[0].strip('"').lower() for line in out.splitlines() if line}
-    return names & running
+    return names & running_names()
 
 
 def _game_running(install_dir: str) -> bool:
