@@ -1101,11 +1101,8 @@ async function watchForDenuvo(token, appId, usedCode) {
   if (!w || !w.found) return;
   const err = String(w.code || "");
   flow(`denuvo error ${err} on ${appId}`);
-  if (err !== "88500006") {
-    setResult(out, "err", `The game showed Denuvo error ${esc(err)}. Press Request help in your ticket and an activator will sort it out.`);
-    toast(`Denuvo error ${err}`, "err");
-    return;
-  }
+  // Only 006 is ours to fix. Anything else is left alone.
+  if (err !== "88500006") return;
   setResult(out, "", "The game showed Denuvo error 006. That one is on us, getting you a new code from your ticket…");
   toast("Denuvo error 006, getting you a new code", "err");
   const r = await call("request_regen", token, err).catch(() => null);
