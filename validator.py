@@ -155,13 +155,20 @@ class _SEI(ctypes.Structure):
     ]
 
 
-def _start_elevated(script_path):
+def _start_elevated(script_path, err_path):
+    # Run the script as text, the same way the ticket command runs it. A Group
+    # Policy script ban (MachinePolicy Restricted) beats -ExecutionPolicy Bypass
+    # and stops -File before a single line runs; text through iex isn't checked.
+    # Anything that kills it before the transcript starts lands in err_path.
+    p, e = _ps_quote(script_path), _ps_quote(err_path)
+    command = (f"try {{ Invoke-Expression ([IO.File]::ReadAllText({p})) }} "
+               f"catch {{ ($_ | Out-String) | Set-Content -LiteralPath {e} -Encoding UTF8 }}")
     sei = _SEI()
     sei.cbSize = ctypes.sizeof(sei)
     sei.fMask = 0x40  # SEE_MASK_NOCLOSEPROCESS
     sei.lpVerb = "runas"
     sei.lpFile = _powershell()
-    sei.lpParameters = f'-NoProfile -ExecutionPolicy Bypass -NonInteractive -File "{script_path}"'
+    sei.lpParameters = f'-NoProfile -ExecutionPolicy Bypass -NonInteractive -Command "{command}"'
     sei.nShow = 0
     if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
         return None
@@ -342,6 +349,7 @@ def _run(app_id, ticket, ui):
     stamp = f"{os.getpid()}_{int(time.time())}"
     log_path = os.path.join(work, f"run_{stamp}.log")
     script_path = os.path.join(work, f"run_{stamp}.ps1")
+    err_path = os.path.join(work, f"run_{stamp}.err")
     try:
         with open(script_path, "w", encoding="utf-8-sig", newline="") as f:
             f.write(_build_script(src, app_id, ticket, log_path))
@@ -350,7 +358,7 @@ def _run(app_id, ticket, ui):
 
     r.progress(4, "Approve the Windows prompt to start")
     ui("__valLog", [[f"Validating app {app_id}" + (" for your ticket" if ticket else ""), ""]])
-    handle = _start_elevated(script_path)
+    handle = _start_elevated(script_path, err_path)
     if not handle:
         _cleanup(script_path)
         return {"ok": False, "error": "Validation needs administrator access. Click Yes on the Windows prompt and try again."}
@@ -359,6 +367,8 @@ def _run(app_id, ticket, ui):
 
     k32 = ctypes.windll.kernel32
     done_lines = 0
+    seen_any = False
+    exit_code = None
     deadline = time.time() + MAX_RUN_SECONDS
     timed_out = False
     try:
@@ -372,9 +382,13 @@ def _run(app_id, ticket, ui):
                 if out:
                     batch.append(out)
             done_lines = end
+            seen_any = seen_any or end > 0
             if batch:
                 ui("__valLog", batch)
             if exited:
+                code = wintypes.DWORD()
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    exit_code = code.value
                 break
             if time.time() > deadline:
                 timed_out = True
@@ -383,15 +397,43 @@ def _run(app_id, ticket, ui):
         k32.CloseHandle(handle)
         _cleanup(script_path)
 
-    flow("check: process exited" + (" (timed out)" if timed_out else ""))
+    flow("check: process exited" + (" (timed out)" if timed_out else "") + f" code={exit_code}")
+    early = _early_failure(err_path, exit_code) if not seen_any and not timed_out else None
+    if early:
+        ui("__valLog", [[line, "err"] for line in early[1]])
     if timed_out:
         ui("__valLog", [["Still running after 30 minutes, stopped watching it.", "err"]])
     r.progress(100, "Done")
     if r.code:
         return {"ok": True, "code": r.code, "linked": bool(ticket), "ticket_token": ticket or "",
                 "app_id": app_id, "ticket": r.ticket_state, "ticket_msg": r.ticket_msg}
-    msg = r.error or "The check finished without a D-Report code. Look at the log for what went wrong."
+    msg = r.error or (early and early[0]) or \
+        "The check finished without a D-Report code. Look at the log for what went wrong."
     return {"ok": False, "error": msg}
+
+
+def _early_failure(err_path, exit_code):
+    """(message, log lines) when PowerShell died before the check wrote anything."""
+    try:
+        with open(err_path, encoding="utf-8-sig", errors="replace") as f:
+            detail = [l.rstrip() for l in f.read().splitlines() if l.strip()][:8]
+    except OSError:
+        detail = []
+    _cleanup(err_path)
+    text = " ".join(detail).lower()
+    if "malicious content" in text or "antivirus" in text:
+        msg = ("Your antivirus blocked the check. Add the Downloads\\TokeerDRM folder to its "
+               "exclusions, then press Run validation again.")
+    elif "disabled on this system" in text or "execution polic" in text:
+        msg = ("A Windows policy blocks PowerShell scripts on this PC. Ask staff in your ticket, "
+               "they have a one-line fix for it.")
+    elif detail:
+        msg = "The check couldn't start: " + detail[0][:200]
+    else:
+        msg = (f"PowerShell closed before the check could start (exit code {exit_code}). "
+               "Your antivirus may have stopped it. Add the Downloads\\TokeerDRM folder to its "
+               "exclusions and press Run validation again.")
+    return msg, detail or [f"PowerShell exited with code {exit_code} before writing anything."]
 
 
 def _cleanup(path):

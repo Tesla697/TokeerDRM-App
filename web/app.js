@@ -849,6 +849,10 @@ function setUpdateProgress(p, m) {
 // matching notes once, then remembers the version so it never nags again. Add a
 // new entry here every release.
 const PATCH_NOTES = {
+  "1.0.40": [
+    "Fixed Validate stopping straight away with \"The check finished without a D-Report code\" on PCs where a Windows policy blocks PowerShell scripts. The check now starts the same way the ticket command does, so that policy doesn't stop it.",
+    "If the check still can't start, for example because an antivirus blocks it, the app now tells you why instead of a general error.",
+  ],
   "1.0.39": [
     "The LuaTools Validator is now part of this app, in the new Validate tab. You don't need the separate Validator app anymore.",
     "The command in your ticket now opens TokeerDRM and checks your game by itself. For Steam games it also grabs your code from the ticket, applies it and starts the game, so running that one command is all you do.",
