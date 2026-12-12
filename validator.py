@@ -21,6 +21,13 @@ SCRIPT_URLS = (
     "https://luatools.vercel.app/Devuvo.ps1",
 )
 SCRIPT_MARKERS = ("Devuvo validation script", "Looking for Steam installation")
+# The wrapper around Devuvo lives in lt_api_links too, so changes to how the
+# check is run go out with a push. _build_script below is the fallback.
+WRAPPER_URLS = (
+    "https://raw.githubusercontent.com/madoiscool/lt_api_links/main/TokeerDRMCheck.ps1",
+    "https://luatools.vercel.app/TokeerDRMCheck.ps1",
+)
+WRAPPER_CONTRACT = "# TKCHECK 1"
 MAX_RUN_SECONDS = 30 * 60
 VERDICT_URL = "https://luastools.xyz/report/verdict/"
 
@@ -34,6 +41,7 @@ _REPORT_RE = re.compile(r"D-Report\s+Code:\s*([A-Za-z0-9_-]*)", re.I)
 _CODE_RE = re.compile(r"^[A-Za-z0-9_-]{5,24}$")
 _ERR_MARK = "##LTERR## "
 _SENT_MARK = "##LTSENT##"
+_PROGRESS_RE = re.compile(r"^##LTPROGRESS##\s+(\d{1,3})\s*(.*)$")
 CLAIM_URL = "https://luastools.xyz/report/claim"
 _BOILER_RE = re.compile(
     r"^\*{5,}$|^(Windows PowerShell transcript|Start time|End time|Username|RunAs User"
@@ -90,6 +98,28 @@ def _fetch_script():
         except Exception as e:
             last = str(e)
     raise RuntimeError(f"Couldn't download the validator script ({last}).")
+
+
+def _fetch_wrapper():
+    for url in WRAPPER_URLS:
+        try:
+            r = requests.get(url, timeout=15, headers={"Cache-Control": "no-cache"})
+            text = r.text.lstrip("\ufeff")
+            if r.status_code == 200 and text.startswith(WRAPPER_CONTRACT):
+                return text
+        except Exception:
+            pass
+    return None
+
+
+def _wrapped_script(wrapper, app_id, ticket, log_path, src_path):
+    head = [
+        f"$env:TK_APPID = {_ps_quote(app_id)}",
+        f"$env:TK_TICKET = {_ps_quote(ticket or '')}",
+        f"$env:TK_LOG = {_ps_quote(log_path)}",
+        f"$env:TK_SCRIPT = {_ps_quote(src_path)}",
+    ]
+    return "\r\n".join(head) + "\r\n" + wrapper
 
 
 def _ps_quote(s):
@@ -217,6 +247,10 @@ class _Run:
 
         if s.startswith(_ERR_MARK.strip()):
             self.error = s[len(_ERR_MARK.strip()):].strip()
+            return None
+        m = _PROGRESS_RE.match(s)
+        if m:
+            self.progress(min(99, int(m.group(1))), m.group(2).strip())
             return None
         if s.startswith(_SENT_MARK):
             sent = s[len(_SENT_MARK):].strip()
@@ -350,17 +384,27 @@ def _run(app_id, ticket, ui):
     log_path = os.path.join(work, f"run_{stamp}.log")
     script_path = os.path.join(work, f"run_{stamp}.ps1")
     err_path = os.path.join(work, f"run_{stamp}.err")
+    src_path = os.path.join(work, f"run_{stamp}.src.ps1")
+    wrapper = _fetch_wrapper()
     try:
+        if wrapper:
+            with open(src_path, "w", encoding="utf-8-sig", newline="") as f:
+                f.write(src)
+            body = _wrapped_script(wrapper, app_id, ticket, log_path, src_path)
+        else:
+            body = _build_script(src, app_id, ticket, log_path)
         with open(script_path, "w", encoding="utf-8-sig", newline="") as f:
-            f.write(_build_script(src, app_id, ticket, log_path))
+            f.write(body)
     except OSError as e:
         return {"ok": False, "error": f"Couldn't write the validator script: {e}"}
+    flow("check: " + ("online wrapper" if wrapper else "built-in wrapper"))
 
     r.progress(4, "Approve the Windows prompt to start")
     ui("__valLog", [[f"Validating app {app_id}" + (" for your ticket" if ticket else ""), ""]])
     handle = _start_elevated(script_path, err_path)
     if not handle:
         _cleanup(script_path)
+        _cleanup(src_path)
         return {"ok": False, "error": "Validation needs administrator access. Click Yes on the Windows prompt and try again."}
     r.progress(6, "Checking your game and Steam setup...")
     flow(f"check {app_id}: started" + (" (linked)" if ticket else ""))
@@ -396,6 +440,7 @@ def _run(app_id, ticket, ui):
     finally:
         k32.CloseHandle(handle)
         _cleanup(script_path)
+        _cleanup(src_path)
 
     flow("check: process exited" + (" (timed out)" if timed_out else "") + f" code={exit_code}")
     early = _early_failure(err_path, exit_code) if not seen_any and not timed_out else None
