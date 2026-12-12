@@ -25,6 +25,7 @@ import requests
 import ost_setup
 import save_watchdog
 import save_vault
+import denuvo_watch
 import validator
 
 try:
@@ -53,7 +54,7 @@ try:
 except ImportError:
     SERVER_URLS = [SERVER_URL]
 APP_TITLE = "TokeerDRM"
-APP_VERSION = "1.0.40"                     # bump on every release
+APP_VERSION = "1.0.41"                     # bump on every release
 UPDATE_REPO = "luatools-dedivision/TokeerDRM-App"  # Forgejo repo whose latest release gates the app
 # Forgejo's own download links skip the CDN and crawl on some routes, so updates
 # come through the luastools.xyz edge mirror and fall back to Forgejo.
@@ -1046,6 +1047,37 @@ class Api:
 
     def flow_log(self, msg: str) -> None:
         _flow("ui: " + str(msg)[:300])
+
+    def watch_game_error(self, app_id: str, seconds: int = 300) -> dict:
+        """Blocks until the game shows a Denuvo error box, closes, or time runs out."""
+        _flow(f"watch {app_id}: started")
+        try:
+            r = denuvo_watch.watch(app_id, seconds=min(max(int(seconds), 10), 900))
+        except Exception as e:
+            r = {"found": False, "reason": f"error {e!r}"}
+        _flow(f"watch {app_id}: {r}")
+        return r
+
+    def close_game(self, app_id: str) -> dict:
+        try:
+            ok = denuvo_watch.close_game(app_id)
+        except Exception as e:
+            _flow(f"close {app_id}: {e!r}")
+            ok = False
+        _flow(f"close {app_id}: closed={ok}")
+        return {"ok": ok}
+
+    def request_regen(self, ticket: str, error: str) -> dict:
+        """Asks the ticket for a new code after the game showed a Denuvo error."""
+        try:
+            r = requests.post("https://luastools.xyz/report/regen", json={"ticket": ticket, "error": error},
+                              timeout=20, headers={"User-Agent": "TokeerDRM"})
+            d = r.json() if r.content else {}
+        except Exception as e:
+            _flow(f"regen request failed: {e!r}")
+            return {"ok": False, "error": "Couldn't reach your ticket."}
+        _flow(f"regen request {error}: {r.status_code} {d}")
+        return {"ok": r.status_code == 200 and bool(d.get("ok")), "error": str(d.get("error") or "")}
 
     def validate(self, text: str, ticket: str = "") -> dict:
         """LuaTools Validator: run Devuvo.ps1 for an AppID or a pasted ticket command."""

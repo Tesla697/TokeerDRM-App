@@ -682,7 +682,7 @@ async function followTicketForCode(token, code) {
         setResult(chip, "ok", "Your ticket sent your code. Applying it and starting the game…");
         toast("Code received from your ticket", "ok");
         await sleep(600);
-        startAutoRedeem(v.activation);
+        startAutoRedeem(v.activation, { token });
         return;
       }
       if (ours && v.state === "fail") {
@@ -849,6 +849,9 @@ function setUpdateProgress(p, m) {
 // matching notes once, then remembers the version so it never nags again. Add a
 // new entry here every release.
 const PATCH_NOTES = {
+  "1.0.41": [
+    "If your game shows Denuvo error 006 right after TokeerDRM starts it from a ticket, the app now gets you a new code from the ticket, closes the game, applies the new code and starts it again by itself. This happens once per ticket. If it comes back after that, press Request help in your ticket.",
+  ],
   "1.0.40": [
     "Fixed Validate stopping straight away with \"The check finished without a D-Report code\" on PCs where a Windows policy blocks PowerShell scripts. The check now starts the same way the ticket command does, so that policy doesn't stop it.",
     "If the check still can't start, for example because an antivirus blocks it, the app now tells you why instead of a general error.",
@@ -1017,14 +1020,16 @@ async function waitForEngineReady(timeoutMs = 120000) {
 }
 
 let __autoRedeemRunning = false;
-async function startAutoRedeem(code) {
+async function startAutoRedeem(code, ctx = null) {
   if (__autoRedeemRunning) return;
   __autoRedeemRunning = true;
   const out = $("#redeemResult");
+  let launched = "", used = "";
   try {
     gotoActivateTab();
     const clean = fillCodeBoxes(code);
     if (clean.length !== 6) { toast("That link had a bad code.", "err"); return; }
+    used = clean;
     toast("Code received, applying…", "ok");
     clearSaveStatus();
 
@@ -1047,7 +1052,7 @@ async function startAutoRedeem(code) {
         setResult(out, "ok", `Ticket applied for app ${r.app_id}. Launching the game…`);
         toast("Applied, launching game", "ok");
         clearCode();
-        try { await call("run_game", r.app_id); } catch {}
+        try { await call("run_game", r.app_id); launched = String(r.app_id); } catch {}
         break;
       }
 
@@ -1084,6 +1089,47 @@ async function startAutoRedeem(code) {
   } finally {
     __autoRedeemRunning = false;
   }
+  if (ctx && ctx.token && launched) watchForDenuvo(ctx.token, launched, used);
+}
+
+// After a ticket's code starts the game: Denuvo 006 means the account behind the
+// code is out of activations. The ticket swaps it for a new code (the same fix as
+// /regenex), and we close the game, apply that code and start it again.
+async function watchForDenuvo(token, appId, usedCode) {
+  const out = $("#redeemResult");
+  const w = await call("watch_game_error", appId, 300).catch(() => null);
+  if (!w || !w.found) return;
+  const err = String(w.code || "");
+  flow(`denuvo error ${err} on ${appId}`);
+  if (err !== "88500006") {
+    setResult(out, "err", `The game showed Denuvo error ${esc(err)}. Press Request help in your ticket and an activator will sort it out.`);
+    toast(`Denuvo error ${err}`, "err");
+    return;
+  }
+  setResult(out, "", "The game showed Denuvo error 006. That one is on us, getting you a new code from your ticket…");
+  toast("Denuvo error 006, getting you a new code", "err");
+  const r = await call("request_regen", token, err).catch(() => null);
+  if (!r || !r.ok) {
+    setResult(out, "err", "The game showed Denuvo error 006 and a new code couldn't be requested automatically. Press Request help in your ticket.");
+    return;
+  }
+  const start = Date.now();
+  while (Date.now() - start < 4 * 60 * 1000) {
+    await sleep(1500);
+    const v = await call("ticket_verdict", token).catch(() => ({}));
+    if (v.activation && v.activation.toUpperCase() !== String(usedCode).toUpperCase()) {
+      setResult(out, "", "New code received. Closing the game and applying it…");
+      await call("close_game", appId).catch(() => null);
+      await sleep(1500);
+      startAutoRedeem(v.activation, { token });
+      return;
+    }
+    if (v.state === "closed") {
+      setResult(out, "err", esc(v.message || "Your ticket couldn't send a new code. Press Request help in your ticket."));
+      return;
+    }
+  }
+  setResult(out, "err", "The new code hasn't arrived yet. Check your ticket in Discord and press Redeem in TokeerDRM there.");
 }
 
 // ── fx: bubbles, cursor glow, glass highlight, ripples ─────────────────────────
