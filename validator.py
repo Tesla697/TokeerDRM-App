@@ -466,9 +466,11 @@ def _early_failure(err_path, exit_code):
         detail = []
     _cleanup(err_path)
     text = " ".join(detail).lower()
-    if "malicious content" in text or "antivirus" in text:
-        msg = ("Your antivirus blocked the check. Add the Downloads\\TokeerDRM folder to its "
-               "exclusions, then press Run validation again.")
+    folders = "Downloads\\TokeerDRM and %TEMP%\\TokeerDRM"
+    if "malicious content" in text or "antivirus" in text or "could not find file" in text \
+            or "cannot find" in text:
+        msg = (f"Your antivirus blocked the check. Add {folders} to its exclusions, "
+               "then press Run validation again.")
     elif "disabled on this system" in text or "execution polic" in text:
         msg = ("A Windows policy blocks PowerShell scripts on this PC. Ask staff in your ticket, "
                "they have a one-line fix for it.")
@@ -476,8 +478,8 @@ def _early_failure(err_path, exit_code):
         msg = "The check couldn't start: " + detail[0][:200]
     else:
         msg = (f"PowerShell closed before the check could start (exit code {exit_code}). "
-               "Your antivirus may have stopped it. Add the Downloads\\TokeerDRM folder to its "
-               "exclusions and press Run validation again.")
+               f"Your antivirus may have stopped it. Add {folders} to its exclusions "
+               "and press Run validation again.")
     return msg, detail or [f"PowerShell exited with code {exit_code} before writing anything."]
 
 
