@@ -849,6 +849,9 @@ function setUpdateProgress(p, m) {
 // matching notes once, then remembers the version so it never nags again. Add a
 // new entry here every release.
 const PATCH_NOTES = {
+  "1.0.42": [
+    "Fixed Steam not opening with \"Failed to load steamui.dll\" after the latest Steam update. Setup now installs engine files that work with the new Steam, and if you have the old ones the Engine tab asks you to press Finish setup once to replace them.",
+  ],
   "1.0.41": [
     "If your game shows Denuvo error 006 right after TokeerDRM starts it from a ticket, the app now gets you a new code from the ticket, closes the game, applies the new code and starts it again by itself. This happens once per ticket. If it comes back after that, press Request help in your ticket.",
   ],

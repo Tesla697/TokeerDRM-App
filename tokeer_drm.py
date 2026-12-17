@@ -54,7 +54,7 @@ try:
 except ImportError:
     SERVER_URLS = [SERVER_URL]
 APP_TITLE = "TokeerDRM"
-APP_VERSION = "1.0.41"                     # bump on every release
+APP_VERSION = "1.0.42"                     # bump on every release
 UPDATE_REPO = "luatools-dedivision/TokeerDRM-App"  # Forgejo repo whose latest release gates the app
 # Forgejo's own download links skip the CDN and crawl on some routes, so updates
 # come through the luastools.xyz edge mirror and fall back to Forgejo.
@@ -1177,6 +1177,9 @@ class Api:
             if st.get("foreign"):
                 msg = (f"Another unlocker ({', '.join(st['foreign'])}) is hooking Steam and would "
                        "block this activation. Click Finish setup on the Engine tab to turn it off, then redeem.")
+            elif st.get("old_proxy"):
+                msg = ("The latest Steam update doesn't work with your old engine files. "
+                       "Click Finish setup on the Engine tab to update them, then redeem.")
             elif st.get("installed"):
                 msg = "OpenSteamTool isn't set up yet — finish setup/repair on the Engine tab, then redeem."
             else:

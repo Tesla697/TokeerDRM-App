@@ -305,7 +305,38 @@ def _proxy_is_engine(sp):
             return False
         if b"OpenSteamTool" not in data:
             return False  # SteamTools' / mktl's / a stock DLL — OST isn't active
+    if _dwmapi_loops(sp):
+        return False
     return True
+
+
+def _dwmapi_loops(sp):
+    """True when Steam's dwmapi.dll is the official OST 1.4.8 proxy. It forwards every
+    export to DWMAPI.<name>, its own name. Steam's 2026-12-16 SteamUI.dll imports
+    DwmSetWindowAttribute, the forward loops back and Steam stops at
+    "Failed to load steamui.dll". The BetterSteamTools proxy calls System32 instead."""
+    try:
+        with open(os.path.join(sp, "dwmapi.dll"), "rb") as f:
+            return b"DWMAPI.DwmSetWindowAttribute" in f.read()
+    except OSError:
+        return False
+
+
+def _proxies_from_zip(raw):
+    """dwmapi.dll + xinput1_4.dll out of a release zip, or {} if either is missing or
+    the dwmapi is the looping one."""
+    out = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            for n in z.namelist():
+                base = os.path.basename(n)
+                if base in ("dwmapi.dll", "xinput1_4.dll"):
+                    out[base] = z.read(n)
+    except Exception:
+        return {}
+    if len(out) != 2 or b"DWMAPI.DwmSetWindowAttribute" in out["dwmapi.dll"]:
+        return {}
+    return out
 
 
 def _disable_file(path):
@@ -424,20 +455,20 @@ def engine_status():
         "toml_ok": toml_ok,
         "foreign": foreign,
         "reset": reset_needed(sp),
+        "old_proxy": _dwmapi_loops(sp),
         "ready": installed and toml_ok and proxy_ok and not foreign,
         "steam_running": _steam_running(),
     }
 
 
 def latest_release_tag(timeout=15):
-    """Latest OpenSteamTool release tag from GitHub, cached ~6h. None on failure."""
+    """Latest BetterSteamTools release tag (our mirror first), cached ~6h. None on failure."""
     now = time.time()
     if _latest_cache["tag"] and (now - _latest_cache["at"]) < _LATEST_TTL:
         return _latest_cache["tag"]
     try:
-        req = urllib.request.Request(OST_RELEASES_API, headers={"User-Agent": "TokeerDRM"})
-        data = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode())
-        tag = data.get("tag_name")
+        data, _src = _release_json(timeout=timeout)
+        tag = (data or {}).get("tag_name")
         if tag:
             _latest_cache.update(tag=tag, at=now)
         return tag
@@ -1105,31 +1136,28 @@ def _add_defender_exclusion(path):
 # ---------------------------------------------------------------------------
 
 def _download_release_zip(progress):
+    # Every engine file (dwmapi.dll, xinput1_4.dll, OpenSteamTool.dll) comes from the
+    # latest BetterSteamTools release, our mirror first. The old OpenSteam001 zip is
+    # never used: its dwmapi.dll loops and stops the current Steam from starting.
     progress(10, "Finding latest OpenSteamTool release…")
-    req = urllib.request.Request(OST_RELEASES_API, headers={"User-Agent": "TokeerDRM"})
-    import json
-    data = json.loads(urllib.request.urlopen(req, timeout=30).read().decode())
-    asset = next((a for a in data.get("assets", [])
-                  if "release" in a["name"].lower() and a["name"].lower().endswith(".zip")), None)
+    rel, _src = _release_json(timeout=30)
+    if not rel:
+        raise RuntimeError("couldn't reach the release server, try again in a minute")
+    asset = next((a for a in rel.get("assets", []) or []
+                  if "release" in a.get("name", "").lower() and a.get("name", "").lower().endswith(".zip")),
+                 None)
     if not asset:
-        raise RuntimeError("Could not find the OpenSteamTool Release zip on GitHub.")
-    progress(20, f"Downloading {asset['name']}…")
-    # Stream the download so the progress bar actually MOVES (20→38%) instead of sitting
-    # frozen at 20% during a single blocking read of the whole zip.
-    req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "TokeerDRM"})
-    resp = urllib.request.urlopen(req, timeout=120)
-    total = int(resp.headers.get("Content-Length") or 0)
-    buf = io.BytesIO()
-    got = 0
-    while True:
-        chunk = resp.read(65536)
-        if not chunk:
-            break
-        buf.write(chunk)
-        got += len(chunk)
-        if total:
-            progress(20 + int(got * 18 / total), f"Downloading {asset['name']}…")
-    return buf.getvalue()
+        raise RuntimeError("the BetterSteamTools release zip wasn't found")
+    progress(20, f"Downloading {asset.get('name')}…")
+    raw, err = _download_dll_asset(asset.get("browser_download_url") or "",
+                                   rel.get("tag_name") or "", asset.get("name") or "",
+                                   lambda p, m: progress(20 + max(0, p - 15) * 18 // 45, m),
+                                   _asset_digest(asset))
+    if not raw:
+        raise RuntimeError(err or "the download didn't finish, try again in a minute")
+    if not _proxies_from_zip(raw):
+        raise RuntimeError("the BetterSteamTools zip is missing its engine files")
+    return raw
 
 
 def install_ost(progress=_noop, fallback_zip=None, force=False):
@@ -1171,12 +1199,7 @@ def install_ost(progress=_noop, fallback_zip=None, force=False):
     try:
         raw = _download_release_zip(progress)
     except Exception as e:
-        if fallback_zip and os.path.exists(fallback_zip):
-            progress(20, "Download failed — using bundled OpenSteamTool…")
-            with open(fallback_zip, "rb") as f:
-                raw = f.read()
-        else:
-            return {"ok": False, "message": f"Couldn't download OpenSteamTool: {e}"}
+        return {"ok": False, "message": f"Couldn't download OpenSteamTool: {e}"}
 
     # Extract just the 3 runtime DLLs into memory.
     progress(40, "Extracting engine…")
@@ -1316,8 +1339,8 @@ def uninstall_ost(progress=_noop):
 
 def install_ost_custom(progress=_noop, fallback_zip=None, force=False, reset=False):
     """Full OST install using our custom OpenSteamTool.dll as the core.
-    Proxy DLLs (dwmapi.dll, xinput1_4.dll) come from the official OST release;
-    the core (OpenSteamTool.dll) comes from our fork. Writes the custom marker.
+    Proxy DLLs (dwmapi.dll, xinput1_4.dll) and the core (OpenSteamTool.dll) all come
+    from the latest BetterSteamTools release. Writes the custom marker.
     Replaces install_ost() so the very first install already uses our DLL.
 
     reset: if DolinTools / Contrary leftovers are in the Steam folder, reset Steam
@@ -1371,17 +1394,12 @@ def install_ost_custom(progress=_noop, fallback_zip=None, force=False, reset=Fal
         _start_steam(sp)
         return {"ok": True, "message": "Custom OpenSteamTool installed — redeem your code."}
 
-    # Full install: proxy DLLs from official OST release zip.
+    # Full install: proxy DLLs from the latest BetterSteamTools release zip.
     progress(5, "Downloading OpenSteamTool…")
     try:
         raw_official = _download_release_zip(progress)   # ticks progress 10→38
     except Exception as e:
-        if fallback_zip and os.path.exists(fallback_zip):
-            progress(20, "Download failed — using bundled OpenSteamTool…")
-            with open(fallback_zip, "rb") as f:
-                raw_official = f.read()
-        else:
-            return {"ok": False, "message": f"Couldn't download OpenSteamTool: {e}"}
+        return {"ok": False, "message": f"Couldn't download OpenSteamTool: {e}"}
 
     progress(38, "Extracting proxy DLLs…")
     proxy_files = {}
@@ -1984,9 +2002,10 @@ def _download_dll_asset(url, tag, name, progress=_noop, digest=""):
     return b"", err
 
 
-def _write_custom_dll(sp, raw, tag, progress=_noop, restart_steam=True):
+def _write_custom_dll(sp, raw, tag, progress=_noop, restart_steam=True, proxies=None):
     """Shut Steam down, drop the DLL + marker in place, and bring Steam back.
-    Shared by every source we can get the DLL from (worker mirror or GitHub)."""
+    Shared by every source we can get the DLL from (worker mirror or GitHub).
+    proxies: fixed dwmapi/xinput1_4 to write as well, when the installed ones loop."""
     if not raw:
         return {"ok": False, "message": _download_failed_message("")}
 
@@ -1996,6 +2015,9 @@ def _write_custom_dll(sp, raw, tag, progress=_noop, restart_steam=True):
     progress(75, "Installing custom OpenSteamTool.dll…")
     try:
         _add_defender_exclusion(sp)
+        for fname, blob in (proxies or {}).items():
+            with open(os.path.join(sp, fname), "wb") as f:
+                f.write(blob)
         with open(os.path.join(sp, "OpenSteamTool.dll"), "wb") as f:
             f.write(raw)
         with open(os.path.join(sp, _CUSTOM_MARKER), "w", encoding="utf-8") as f:
@@ -2075,12 +2097,15 @@ def install_custom_dll(progress=_noop, restart_steam=True):
     if not raw:
         return {"ok": False, "message": _download_failed_message(err)}
 
+    proxies = {}
     if is_zip:
+        if _dwmapi_loops(sp):
+            proxies = _proxies_from_zip(raw)
         raw = _dll_from_zip(raw)
         if not raw:
             return {"ok": False, "message": "opensteamtool.dll not found in the release zip."}
 
-    return _write_custom_dll(sp, raw, tag, progress, restart_steam)
+    return _write_custom_dll(sp, raw, tag, progress, restart_steam, proxies)
 
 
 if __name__ == "__main__":
