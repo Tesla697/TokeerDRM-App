@@ -248,7 +248,9 @@ function initRedeem() {
         setResult(out, "ok", `Ticket applied for app ${r.app_id}. Auto-launching the game…`);
         toast("Applied, launching game", "ok");
         clearCode();
-        try { await call("run_game", r.app_id); } catch {}
+        let ran = false;
+        try { await call("run_game", r.app_id); ran = true; } catch {}
+        if (ran) ticketForCode(code).then((t) => { if (t) watchForDenuvo(t, String(r.app_id), code); });
       } else {
         setResult(out, "err", r.error || "Something went wrong.");
         toast(r.error || "Redeem failed", "err");
@@ -661,6 +663,7 @@ async function followTicketForCode(token, code) {
   if (!token || valFollowing === token) return;
   valFollowing = token;
   valFollowed = token;
+  rememberTicket(token);
   code = String(code || "").toLowerCase();
   const steam = token.startsWith("v");
   const chip = $("#valTicket");
@@ -849,6 +852,9 @@ function setUpdateProgress(p, m) {
 // matching notes once, then remembers the version so it never nags again. Add a
 // new entry here every release.
 const PATCH_NOTES = {
+  "1.0.43": [
+    "The Denuvo error 006 fix now works however you apply your code. Before, it only kicked in when the app picked up the code by itself after Validate. Now it also works when you press Redeem in TokeerDRM in Discord or paste the code and press Apply, even if you closed the app in between.",
+  ],
   "1.0.42": [
     "Fixed Steam not opening with \"Failed to load steamui.dll\" after the latest Steam update. Setup now installs engine files that work with the new Steam, and if you have the old ones the Engine tab asks you to press Finish setup once to replace them.",
   ],
@@ -1022,10 +1028,42 @@ async function waitForEngineReady(timeoutMs = 120000) {
   return false;
 }
 
+// The ticket a Steam code came from, kept across restarts so the 006 watcher still
+// knows which ticket to ask for a new code when the code is applied later through
+// the Discord button or by hand.
+const LAST_TICKET_KEY = "tokeerdrm.lastTicket";
+const LAST_TICKET_MAX_AGE = 3 * 24 * 60 * 60 * 1000;
+
+function rememberTicket(token) {
+  if (!token || !String(token).startsWith("v")) return;
+  try { localStorage.setItem(LAST_TICKET_KEY, JSON.stringify({ token, at: Date.now() })); } catch {}
+}
+
+async function ticketForCode(code, extra = "") {
+  const want = String(code || "").toUpperCase();
+  if (want.length !== 6) return "";
+  const tokens = [];
+  if (extra) tokens.push(extra);
+  try {
+    const t = JSON.parse(localStorage.getItem(LAST_TICKET_KEY) || "null");
+    if (t && t.token && Date.now() - (t.at || 0) < LAST_TICKET_MAX_AGE && !tokens.includes(t.token)) tokens.push(t.token);
+  } catch {}
+  for (const token of tokens) {
+    const v = await call("ticket_verdict", token).catch(() => ({}));
+    if (v && v.activation && v.activation.toUpperCase() === want) return token;
+  }
+  return "";
+}
+
 let __autoRedeemRunning = false;
+let __autoRedeemLateToken = "";
 async function startAutoRedeem(code, ctx = null) {
-  if (__autoRedeemRunning) return;
+  if (__autoRedeemRunning) {
+    if (ctx && ctx.token) __autoRedeemLateToken = ctx.token;
+    return;
+  }
   __autoRedeemRunning = true;
+  __autoRedeemLateToken = "";
   const out = $("#redeemResult");
   let launched = "", used = "";
   try {
@@ -1092,15 +1130,23 @@ async function startAutoRedeem(code, ctx = null) {
   } finally {
     __autoRedeemRunning = false;
   }
-  if (ctx && ctx.token && launched) watchForDenuvo(ctx.token, launched, used);
+  if (!launched) return;
+  const token = (ctx && ctx.token) || await ticketForCode(used, __autoRedeemLateToken);
+  __autoRedeemLateToken = "";
+  if (token) watchForDenuvo(token, launched, used);
 }
 
 // After a ticket's code starts the game: Denuvo 006 means the account behind the
 // code is out of activations. The ticket swaps it for a new code (the same fix as
 // /regenex), and we close the game, apply that code and start it again.
+let __watchingApp = "";
 async function watchForDenuvo(token, appId, usedCode) {
+  if (__watchingApp === appId) return;
+  __watchingApp = appId;
+  flow(`006 watch on ${appId}`);
   const out = $("#redeemResult");
   const w = await call("watch_game_error", appId, 300).catch(() => null);
+  __watchingApp = "";
   if (!w || !w.found) return;
   const err = String(w.code || "");
   flow(`denuvo error ${err} on ${appId}`);
