@@ -852,6 +852,10 @@ function setUpdateProgress(p, m) {
 // matching notes once, then remembers the version so it never nags again. Add a
 // new entry here every release.
 const PATCH_NOTES = {
+  "1.0.44": [
+    "Street Fighter 6 saves now carry over when you redeem a new code. Before, the game called your old save corrupt and could get stuck on error 1008. The app now moves your save to the new activation before the game starts.",
+    "Your old Street Fighter 6 save is always backed up first. If the app can't tell which activation it came from, it's kept in the backup folder and the game starts a new one, so you don't get stuck on the error.",
+  ],
   "1.0.43": [
     "The Denuvo error 006 fix now works however you apply your code. Before, it only kicked in when the app picked up the code by itself after Validate. Now it also works when you press Redeem in TokeerDRM in Discord or paste the code and press Apply, even if you closed the app in between.",
   ],

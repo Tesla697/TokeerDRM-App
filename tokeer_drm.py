@@ -54,7 +54,7 @@ try:
 except ImportError:
     SERVER_URLS = [SERVER_URL]
 APP_TITLE = "TokeerDRM"
-APP_VERSION = "1.0.43"                     # bump on every release
+APP_VERSION = "1.0.44"                     # bump on every release
 UPDATE_REPO = "luatools-dedivision/TokeerDRM-App"  # Forgejo repo whose latest release gates the app
 # Forgejo's own download links skip the CDN and crawl on some routes, so updates
 # come through the luastools.xyz edge mirror and fall back to Forgejo.
@@ -1272,7 +1272,7 @@ class Api:
         # flow (run_game) or manually from Steam. It re-signs the save onto this
         # activation before the game opens, then launches the game itself.
         if owner and save_watchdog.is_supported(app_id):
-            save_watchdog.start(app_id, owner, ui=_push_save)
+            save_watchdog.start(app_id, owner, ui=_push_save, prev_id=prev_sid)
         elif owner:
             # Everything else: saves kept per SteamID move to the new id. Done
             # before returning so the one-click launch can't race the copy.

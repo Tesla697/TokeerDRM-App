@@ -23,6 +23,7 @@ Everything here is best effort: any failure is logged and leaves the account's
 own saves alone; it never raises into the UI.
 """
 
+import json
 import os
 import re
 import shutil
@@ -34,6 +35,8 @@ import time
 import urllib.request
 import zipfile
 
+import citrus_save
+
 STEAMID64_BASE = 76561197960265728
 
 # appid -> MandarinJuice profile filename. Only these four have a profile, which is
@@ -44,6 +47,8 @@ SUPPORTED = {
     "2852190": "Monster Hunter Stories 3 Twisted Reflection v1.bin",
     "2638890": "Onimusha Way of the Sword v1.bin",
 }
+# Street Fighter 6 locks its saves another way, which citrus_save handles itself.
+CITRUS = {"1364780"}
 
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -59,12 +64,13 @@ LOG_PATH = os.path.join(_DATA_DIR, "save_carry.log")
 # MandarinJuice is framework-dependent on .NET 10. When the PC doesn't have it we
 # fetch Microsoft's runtime zip into our own folder and point the tool at it, so
 # there's no installer and no admin prompt.
+_IDS_PATH = os.path.join(_DATA_DIR, "save_ids.json")
 _RUNTIME_DIR = os.path.join(_DATA_DIR, "dotnet")
 _RUNTIME_URL = "https://aka.ms/dotnet/10.0/dotnet-runtime-win-x64.zip"
 
 
 def is_supported(app_id: str) -> bool:
-    return str(app_id) in SUPPORTED
+    return str(app_id) in SUPPORTED or str(app_id) in CITRUS
 
 
 def steam_path() -> str:
@@ -649,12 +655,179 @@ def _registry_steam_id(app_id: str) -> str:
         return ""
 
 
-def _restore(app_id: str, new_id: str, report) -> None:
+def _past_ids(app_id: str) -> list:
+    """Activation ids this game has run under on this PC, newest first."""
+    ids = []
+    try:
+        with open(_IDS_PATH, encoding="utf-8") as fh:
+            ids += json.load(fh).get(app_id, [])[::-1]
+    except Exception:
+        pass
+    try:  # redeems from before this game was handled here
+        with open(os.path.join(_DATA_DIR, "save_vault.json"), encoding="utf-8") as fh:
+            ids += json.load(fh)["apps"][app_id]["ids"][::-1]
+    except Exception:
+        pass
+    return [str(i) for i in ids if str(i).isdigit()]
+
+
+def _remember_id(app_id: str, steam_id: str) -> None:
+    try:
+        try:
+            with open(_IDS_PATH, encoding="utf-8") as fh:
+                known = json.load(fh)
+        except Exception:
+            known = {}
+        ids = [i for i in known.get(app_id, []) if i != str(steam_id)]
+        known[app_id] = (ids + [str(steam_id)])[-50:]
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        with open(_IDS_PATH + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(known, fh)
+        os.replace(_IDS_PATH + ".tmp", _IDS_PATH)
+    except Exception as e:
+        _file_log("couldn't remember the activation id: %r" % e)
+
+
+def _userdata_ids(steam: str, app_id: str) -> list:
+    """Every account id with a userdata folder, the ones that have this game first.
+    An activation leaves a folder named after its account."""
+    root = os.path.join(steam, "userdata")
+    try:
+        names = [n for n in os.listdir(root) if n.isdigit() and n != "0"]
+    except OSError:
+        return []
+    return sorted(names, key=lambda n: not os.path.isdir(os.path.join(root, n, app_id)))
+
+
+def _citrus_files(folder: str) -> list:
+    """All of them count here. data00-1.bin is the main save in Street Fighter 6, not
+    a cache file like in the other games."""
+    try:
+        return [os.path.join(folder, n) for n in sorted(os.listdir(folder))
+                if n.lower().endswith(".bin") and os.path.isfile(os.path.join(folder, n))]
+    except OSError:
+        return []
+
+
+def _restore_citrus(app_id: str, new_id: str, prev_id: str, steam: str, active: str,
+                    install_dir: str, report) -> None:
+    def folder_of(account):
+        return os.path.join(steam, "userdata", account, app_id, "remote", "win64_save")
+
+    if not active:
+        report("Couldn't tell which Steam account is signed in, so your save was left as it "
+               "was. Opening the game.", kind="err")
+        _launch(app_id)
+        return
+    target = folder_of(active)
+    source = target
+    if not _citrus_files(source):
+        others = [folder_of(a) for a, _remote in _acti_folders(steam, app_id) if a != active]
+        others = [f for f in others if _citrus_files(f)]
+        if not others:
+            report("No save found to carry over. Opening the game.", kind="ok")
+            _launch(app_id)
+            return
+        source = max(others, key=lambda f: max(os.path.getmtime(p) for p in _citrus_files(f)))
+        report("No save on this Steam account yet; bringing over your save from another folder.")
+    report.note("source=%s target=%s" % (source, target))
+
+    if not _ensure_closed(install_dir, report):
+        report("The game is still open, so your save was not carried over this time.", kind="err")
+        return
+    report("Carrying your save over before the game starts...", 0)
+
+    ids = [str(new_id), str(prev_id or "")] + _past_ids(app_id) + [active] + _userdata_ids(steam, app_id)
+    seen, candidates = set(), []
+    for i in ids:
+        if i.isdigit() and int(i) & 0xffffffff not in seen:
+            seen.add(int(i) & 0xffffffff)
+            candidates.append(i)
+
+    files = _citrus_files(source)
+    ready, current, unread, foreign = {}, [], [], []
+    for n, path in enumerate(files):
+        name = os.path.basename(path)
+        report.bar(n * 100 // len(files), "Carrying your save over (%s)..." % name)
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if not citrus_save.is_save(data):
+            unread.append(name)
+            continue
+        owner = citrus_save.find_owner(data, candidates)
+        report.note("%s locked to %s" % (name, owner or "?"))
+        if owner is None:
+            foreign.append(path)
+        elif owner == candidates[0]:
+            current.append(name)
+            if source != target:
+                ready[name] = data
+        else:
+            try:
+                ready[name] = citrus_save.resign(data, owner, new_id)
+            except ValueError as e:
+                report.note("%s: %s" % (name, e))
+                unread.append(name)
+    report.note("ready=%s current=%s unread=%s foreign=%s"
+                % (sorted(ready), current, unread, [os.path.basename(f) for f in foreign]))
+
+    if source != target:
+        foreign = []  # not in the way of the game, leave them there
+    if not ready and not foreign:
+        if current:
+            report("Your save already matches this activation. Opening the game.", kind="ok")
+        else:
+            report("Couldn't read your save, so it was left as it was. Opening the game.", kind="err")
+        _launch(app_id)
+        return
+
+    app_dir = os.path.join(steam, "userdata", active, app_id)
+    _backup(files, app_dir, report)
+    os.makedirs(target, exist_ok=True)
+    try:
+        for name, data in ready.items():
+            tmp = os.path.join(target, name + ".tmp")
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, os.path.join(target, name))
+        if foreign:
+            # The game can't open these and gets stuck on error 1008 while they're
+            # there. Kept apart from the timed backups so they're never cleaned up.
+            aside = os.path.join(app_dir, "ltsave_backup", "unread-" + time.strftime("%Y%m%d-%H%M%S"))
+            os.makedirs(aside, exist_ok=True)
+            for path in foreign:
+                shutil.move(path, os.path.join(aside, os.path.basename(path)))
+            report.note("set aside in %s" % aside)
+    except OSError as e:
+        report.note("write failed: %r" % e)
+        report("Couldn't write your save. Close anything using the save folder and redeem again.",
+               kind="err")
+        return
+    _void_remotecache(app_dir)
+
+    if foreign and not ready:
+        report("Your old save is from an account this PC doesn't know, so the game will start a "
+               "new one. The old save is kept in %s" % aside, kind="err")
+    else:
+        report("Your save was carried over. Starting the game...", kind="ok")
+    _launch(app_id)
+
+
+def _void_remotecache(app_dir: str) -> None:
+    """A stale remotecache.vdf makes Steam re-pull the old cloud copy over ours."""
+    rc = os.path.join(app_dir, "remotecache.vdf")
+    try:
+        if os.path.isfile(rc):
+            os.replace(rc, rc + "_org")
+    except Exception:
+        pass
+
+
+def _restore(app_id: str, new_id: str, report, prev_id: str = "") -> None:
     steam = steam_path()
     if not steam:
         report.note("no Steam path in the registry")
         return
-    profile_name = SUPPORTED[app_id]
 
     # The id the game signs its save with = the activation account (what its
     # spoofed GetSteamID returns), as a 32-bit account id. Read it live from the
@@ -688,6 +861,12 @@ def _restore(app_id: str, new_id: str, report) -> None:
             report.note("Steam account still unknown after waiting; using biggest save on disk")
     install_dir = _install_dir(steam, app_id)
     report.note("carry app=%s new=%s active=%s install=%s" % (app_id, new_uid, active, install_dir))
+
+    if app_id in CITRUS:
+        _restore_citrus(app_id, str(new_id), prev_id, steam, active, install_dir, report)
+        _remember_id(app_id, new_id)
+        return
+    profile_name = SUPPORTED[app_id]
 
     # The game reads and writes its save ONLY in the signed-in account's folder, so
     # that folder holds the latest progress and is also where the carried save goes.
@@ -845,13 +1024,7 @@ def _restore(app_id: str, new_id: str, report) -> None:
     except Exception:
         pass
 
-    # Stale remotecache.vdf makes Steam re-pull the old cloud copy over ours.
-    rc = os.path.join(os.path.dirname(target_remote), "remotecache.vdf")
-    try:
-        if os.path.isfile(rc):
-            os.replace(rc, rc + "_org")
-    except Exception:
-        pass
+    _void_remotecache(os.path.dirname(target_remote))
 
     report("Your save was carried over. Starting the game...", kind="ok")
     _launch(app_id)
@@ -865,7 +1038,7 @@ _armed_lock = threading.Lock()
 _finished: dict = {}
 
 
-def start(app_id: str, new_id: str = "", ui=None) -> None:
+def start(app_id: str, new_id: str = "", ui=None, prev_id: str = "") -> None:
     """Kick off the carry-over in the background. ui(pct, msg, kind) gets status
     for the app. No-op for unsupported games or when the activation SteamID isn't
     known. Guarded so redeem() and run_game() firing in the same one-click flow arm
@@ -887,7 +1060,7 @@ def start(app_id: str, new_id: str = "", ui=None) -> None:
 
     def worker():
         try:
-            _restore(app_id, new_id, report)
+            _restore(app_id, new_id, report, prev_id)
         except Exception as e:
             report.note("crashed: %r" % e)
             report("Save carry-over skipped: %s" % e, kind="err")
