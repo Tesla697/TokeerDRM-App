@@ -36,10 +36,11 @@ PACK_URL = "https://github.com/madoiscool/lt_api_links/releases/download/version
 
 # Games whose latest Steam build breaks activation. The pinned build, its lua
 # and its manifests all come from the pack; only the name lives here.
-VERSION_LOCKED = {
-    "3751950": "Assassin's Creed Black Flag Resynced",
-    "3405690": "EA SPORTS FC 26",
-}
+VERSION_LOCKED = {}
+
+# Games that used to be locked. Their old pin is taken out of config.yaml so the
+# game can update again.
+UNLOCKED = {"3751950", "3405690"}
 
 MANIFEST_MAGIC = b"\xd0\x17\xf6\x71"
 
@@ -382,6 +383,65 @@ def sync_pins(appid, pins, build_id):
     return True, None
 
 
+def drop_manifest_pin(text, appid):
+    """Return config.yaml without this app's ManifestPins entry, or None when it
+    has none."""
+    trailing = text.endswith("\n")
+    lines = text.split("\n")
+    if trailing:
+        lines.pop()
+    header = None
+    for i, line in enumerate(lines):
+        if re.match(r"^ManifestPins\s*:\s*(#.*)?$", line):
+            header = i
+            break
+    if header is None:
+        return None
+    block_end = _block_end(lines, header)
+    start = None
+    for i in range(header + 1, block_end + 1):
+        m = re.match(r"^  (\d+)\s*:\s*$", lines[i])
+        if m and int(m.group(1)) == int(appid):
+            start = i
+            break
+    if start is None:
+        return None
+    end = block_end
+    for j in range(start + 1, block_end + 1):
+        if re.match(r"^  \S", lines[j]):
+            end = j - 1
+            break
+    del lines[start:end + 1]
+    block_end -= end - start + 1
+    if not any(re.match(r"^  \S", l) for l in lines[header + 1:block_end + 1]):
+        del lines[header:block_end + 1]
+    return "\n".join(lines) + ("\n" if trailing else "")
+
+
+def release(appid):
+    """Take a formerly locked game's pin out of config.yaml. Returns True when
+    one was removed."""
+    if str(appid) not in UNLOCKED:
+        return False
+    path = config_file()
+    current = _read_text(path)
+    if not current:
+        return False
+    updated = drop_manifest_pin(current, appid)
+    if updated is None:
+        return False
+    if not os.path.exists(path + ".bak"):
+        try:
+            shutil.copyfile(path, path + ".bak")
+        except OSError:
+            pass
+    try:
+        _write_atomic(path, updated)
+    except OSError:
+        return False
+    return True
+
+
 def mark_import(appid):
     """List the app in lumen_lua_imports.txt, the way the plugin does, so it
     treats the script as published rather than something to clean up."""
@@ -601,7 +661,10 @@ def main():
         return 2
     appid = sys.argv[1]
     if not is_locked(appid):
-        print("App %s is not version-locked, nothing to do." % appid)
+        if release(appid):
+            print("Removed the old version lock for app %s. Restart Steam so it can update the game." % appid)
+        else:
+            print("App %s is not version-locked, nothing to do." % appid)
         return 0
     st = apply(appid)
     print_status(st)

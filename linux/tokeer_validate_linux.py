@@ -175,6 +175,8 @@ def main():
         if not lock["ready"]:
             vlock.print_next_steps(lock)
             sys.exit(1)
+    elif vlock is not None and vlock.release(appid):
+        print("[*] Removed the old version lock for this game. Restart Steam so it can update it.")
 
     print(f"Checking Tokeer {mode} setup for app {appid} ...")
     installdir, manifest = find_install(appid)
